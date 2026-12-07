@@ -1,0 +1,5 @@
+model,family,version,correct,errors,distance_1,distance_2,distance_3,within_one_share,adjacent_share_among_errors,most_frequent_direction,count_per_most_frequent_direction
+Random Forest · исходный,Random Forest,исходный,532,226,171,49,6,0.9274406332453826,0.7566371681415929,0→1,51
+Random Forest · настроенный,Random Forest,настроенный,531,227,171,50,6,0.9261213720316622,0.7533039647577092,0→1,51
+CatBoost · исходный,CatBoost,исходный,550,208,155,41,12,0.9300791556728232,0.7451923076923077,0→1,49
+CatBoost · настроенный,CatBoost,настроенный,541,217,165,44,8,0.9313984168865436,0.7603686635944701,0→1,50
