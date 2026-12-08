@@ -1,2 +1,7 @@
-pandas>=2.0
-playwright>=1.40
+streamlit==1.68.0
+pandas==3.1.2
+numpy==2.5.5
+scipy==1.18.1
+scikit-learn==1.9.1
+catboost==1.2.10
+joblib==1.6.0

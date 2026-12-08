@@ -19,3 +19,23 @@ Thumbs.db
 
 # Большой raw-файл — раскомментируйте, если не хотите коммитить 30 МБ
 # data/raw/coffee_beans_parsed.csv
+
+# Local credentials and tool settings
+.env
+.env.*
+!.env.example
+.streamlit/secrets.toml
+/.aws/
+/.agents/
+/.codex/
+*.pem
+*.key
+
+# Local test caches and temporary files
+.pytest_cache/
+.mypy_cache/
+.ruff_cache/
+*.tmp
+*.bak
+*.log
+/models/.staging-*/
