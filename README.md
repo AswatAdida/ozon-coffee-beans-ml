@@ -2,6 +2,11 @@
 
 Учебное исследование карточек зернового кофе из снимка каталога Ozon.
 
+[**Открыть публичный сервис Ozon Coffee Beans ML**](https://ozon-coffee-beans-ml.streamlit.app/)
+
+- **Статус проекта:** исследование завершено, демонстрационный сервис опубликован на Streamlit Community Cloud и проверен вручную.
+- Публичным приложением можно пользоваться в браузере без локальной установки Python.
+
 - **Регрессия** оценивает цену упаковки в рублях. Основная метрика — MAPE на исходной шкале цены.
 - **Классификация** оценивает класс накопленной популярности по числу отзывов. Основная метрика — F1-macro. Для прогноза класса нужна известная цена карточки.
 
@@ -103,6 +108,6 @@ python3.14 -m venv .venv
 .venv/bin/python -m unittest discover -s tests -p test_streamlit_app.py -v
 ```
 
-### Будущее развёртывание на Streamlit Community Cloud
+### Публичное развёртывание на Streamlit Community Cloud
 
-После публикации этой ветки выберите в Community Cloud репозиторий и ветку `feat/course-aligned-modeling`, укажите `app.py` как точку входа и **Python 3.14** в Advanced settings. Community Cloud использует корневой `requirements.txt`. Секреты для запуска не требуются. Условия распространения набора данных остаются отдельным лицензионным вопросом. После развёртывания проверьте демонстрационную форму, загрузку обеих моделей и прогноз без известной цены. [Инструкция Streamlit](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/deploy)
+Сервис доступен по адресу [ozon-coffee-beans-ml.streamlit.app](https://ozon-coffee-beans-ml.streamlit.app/). Основные сценарии проверены вручную. Посетителю не нужно устанавливать Python или загружать модели: приложение работает в браузере, а артефакты уже доступны в опубликованном репозитории. Для повторного развёртывания выберите репозиторий и ветку `main`, укажите `app.py` как точку входа и **Python 3.14** в Advanced settings. Community Cloud использует корневой `requirements.txt`. Секреты для запуска не требуются. Условия распространения набора данных остаются отдельным лицензионным вопросом. [Инструкция Streamlit](https://docs.streamlit.io/deploy/streamlit-community-cloud/deploy-your-app/deploy)
