@@ -1,0 +1,198 @@
+{
+  "stage": "03.18",
+  "versions": {
+    "python": "3.14.4",
+    "numpy": "2.5.5",
+    "pandas": "3.1.2",
+    "scipy": "1.18.1",
+    "scikit-learn": "1.9.1",
+    "catboost": "1.2.10",
+    "joblib": "1.6.0"
+  },
+  "training": {
+    "experiment": "A",
+    "parts": [
+      "train",
+      "validation"
+    ],
+    "n_cards": 4295,
+    "split_counts": {
+      "train": 3537,
+      "validation": 758,
+      "test": 758
+    },
+    "dataset": {
+      "path": "data/processed/coffee_beans_eda.csv",
+      "sha256": "9776abdd3cc50bfe79a3d084349c7c7d5cc3a20197156450b04755d79475c9b4"
+    },
+    "assignment": {
+      "path": "data/splits/random_split.csv",
+      "sha256": "444ed83fb76a322f5989bdb50c737978b417e3d61e1c0603ae24271a0b0c3a9c"
+    },
+    "preprocessing": {
+      "path": "src/preprocessing.py",
+      "sha256": "c6af4970459f0993fc2cdd5583967d2a00fc14057e43ef0da7a86edb4df8c397"
+    }
+  },
+  "price": {
+    "configuration_id": "rf_log_tuned",
+    "configuration_source": "notebooks/03_08_price_regression_final.ipynb",
+    "artifact": {
+      "path": "models/rf_log_tuned.joblib",
+      "size_bytes": 14483740,
+      "sha256": "cb51bd72dc77acc4d5ab7f4894e709168ab115a2f56432d25ee7e010791907d4"
+    },
+    "model_params": {
+      "bootstrap": true,
+      "ccp_alpha": 0.0,
+      "criterion": "squared_error",
+      "max_depth": null,
+      "max_features": 1.0,
+      "max_leaf_nodes": null,
+      "max_samples": null,
+      "min_impurity_decrease": 0.0,
+      "min_samples_leaf": 1,
+      "min_samples_split": 2,
+      "min_weight_fraction_leaf": 0.0,
+      "monotonic_cst": null,
+      "n_estimators": 200,
+      "n_jobs": 1,
+      "oob_score": false,
+      "random_state": 42,
+      "verbose": 0,
+      "warm_start": false
+    },
+    "features": [
+      "weight_g_actual",
+      "units_in_pack",
+      "segment",
+      "brand",
+      "roast_group",
+      "bean_composition",
+      "arabica_percent",
+      "taste_group",
+      "origin_group",
+      "origin_countries_count",
+      "manufacturer_country",
+      "shelf_life_days",
+      "min_temperature",
+      "max_temperature"
+    ],
+    "preprocessor": "make_tree_preprocessor('price')",
+    "fit_target": "log1p(price)",
+    "output": "expm1(prediction).clip(min=0), RUB",
+    "row_order": "random_split.csv filtered to train and validation in file order",
+    "ordered_sku_sha256": "6d994f8e10119d10cbf6b081ddb150b489cb386070f057035f36257e1f822199",
+    "historical_test": {
+      "status": "historical_test_A_from_final_evaluation",
+      "source": {
+        "path": "reports/price_regression_final_metrics.csv",
+        "sha256": "d88e6eb1d246c42a8b6e56aa52e5f2145bcf30b69c77da55cd47f96bb4b38aa8"
+      },
+      "metrics": {
+        "test_mape_pct": 12.879312561656825,
+        "test_mae_rub": 307.8085622897585,
+        "test_rmse_rub": 980.5017732544705,
+        "test_r2": 0.5978005438895753
+      }
+    }
+  },
+  "popularity": {
+    "configuration_id": "catboost_tuned",
+    "configuration_source": "notebooks/03_12_popularity_classification_final.ipynb",
+    "artifact": {
+      "path": "models/catboost_tuned.cbm",
+      "size_bytes": 1259128,
+      "sha256": "09d6cea8a6c14dd611bd5fa01ea9a09aa0ca4a8f279a67e992b70712706886b5"
+    },
+    "model_params": {
+      "depth": 4,
+      "iterations": 1000,
+      "learning_rate": 0.1,
+      "l2_leaf_reg": 3,
+      "random_seed": 42,
+      "verbose": false,
+      "allow_writing_files": false,
+      "thread_count": 4
+    },
+    "thread_count_rule": "min(4, joblib.cpu_count())",
+    "features": [
+      "weight_g_actual",
+      "units_in_pack",
+      "segment",
+      "brand",
+      "roast_group",
+      "bean_composition",
+      "arabica_percent",
+      "taste_group",
+      "origin_group",
+      "origin_countries_count",
+      "manufacturer_country",
+      "shelf_life_days",
+      "min_temperature",
+      "max_temperature",
+      "price"
+    ],
+    "categorical_features": [
+      "segment",
+      "brand",
+      "roast_group",
+      "bean_composition",
+      "taste_group",
+      "origin_group",
+      "manufacturer_country"
+    ],
+    "preprocessor": "prepare_catboost(frame, 'popularity')",
+    "class_order": [
+      0,
+      1,
+      2,
+      3
+    ],
+    "probability_columns": [
+      "proba_0",
+      "proba_1",
+      "proba_2",
+      "proba_3"
+    ],
+    "class_bounds_source": "notebooks/02_eda_clean.ipynb",
+    "class_bounds": [
+      {
+        "class": 0,
+        "min_reviews_inclusive": 0,
+        "max_reviews_inclusive": 99
+      },
+      {
+        "class": 1,
+        "min_reviews_inclusive": 100,
+        "max_reviews_inclusive": 999
+      },
+      {
+        "class": 2,
+        "min_reviews_inclusive": 1000,
+        "max_reviews_inclusive": 9999
+      },
+      {
+        "class": 3,
+        "min_reviews_inclusive": 10000,
+        "max_reviews_inclusive": null
+      }
+    ],
+    "row_order": "train followed by validation, each in random_split.csv file order",
+    "ordered_sku_sha256": "24db56647fc7f9e4f8decf9e389804d1451f89a04e6bb6f1628f6f7d0bfbfecb",
+    "historical_test": {
+      "status": "historical_test_A_from_final_evaluation",
+      "source": {
+        "path": "reports/popularity_classification_final_metrics.csv",
+        "sha256": "7eaf7d58a178781a61c52cce44c9b0f6b7e2530fe0347d8ff30d903d05e25a01"
+      },
+      "metrics": {
+        "test_f1_macro": 0.7644146452135029,
+        "test_accuracy": 0.762532981530343,
+        "test_precision_macro": 0.7622672627576613,
+        "test_recall_macro": 0.7675678093051509,
+        "test_roc_auc_ovr_macro": 0.9356589737754997
+      }
+    }
+  }
+}
