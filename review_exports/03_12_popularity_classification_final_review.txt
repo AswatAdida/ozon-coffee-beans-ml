@@ -1,0 +1,571 @@
+Источник: notebooks/03_12_popularity_classification_final.ipynb
+
+========================================================================
+Ячейка 1
+Тип: markdown
+Номер выполнения: —
+# 3.12б. Итоговая классификация популярности · эксперимент A
+
+Финальная модель зафиксирована по среднему CV F1-macro на этапе 3.12а. Это CatBoost с
+`depth=4`, `iterations=1000`, `learning_rate=0.1` и `l2_leaf_reg=3`.
+Все 13 конфигураций обучаются на train + validation и оцениваются на одной тестовой выборке.
+Порядок моделей берётся из исторического рейтинга CV. Результаты test используются для итоговой оценки.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 2
+Тип: markdown
+Номер выполнения: —
+## 1. Окружение и параметры, зафиксированные до оценки
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 3
+Тип: code
+Номер выполнения: —
+from pathlib import Path
+import json
+import sys
+from time import perf_counter
+
+root = Path.cwd()
+if root.name == "notebooks":
+    root = root.parent
+assert Path(sys.prefix).resolve() == (root / ".venv").resolve(), "Выберите ядро проекта из .venv"
+sys.path.insert(0, str(root))
+
+from IPython.display import Markdown, display
+from catboost import CatBoostClassifier
+from joblib import cpu_count
+from lightgbm import LGBMClassifier
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import GradientBoostingClassifier, RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    accuracy_score, classification_report, confusion_matrix, f1_score,
+    precision_score, recall_score, roc_auc_score, roc_curve,
+)
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.pipeline import Pipeline
+from sklearn.tree import DecisionTreeClassifier
+from xgboost import XGBClassifier
+
+from src.preprocessing import (
+    categorical_features, make_linear_preprocessor, make_tree_preprocessor,
+    popularity_features, prepare_catboost, price_features,
+)
+
+sns.set_theme(style="whitegrid")
+reports = root / "reports"
+classes = [0, 1, 2, 3]
+probability_columns = [f"proba_{label}" for label in classes]
+final_id = "catboost_tuned"
+output_prefix = "popularity_classification_final_"
+
+ranking = pd.read_csv(reports / "classification_model_comparison.csv").sort_values("rank")
+candidates = pd.read_csv(reports / "classification_all_candidates.csv")
+assert ranking["rank"].tolist() == list(range(1, 10)) and ranking["algorithm"].is_unique
+
+best_configs = {
+    "CatBoost": ("catboost_tuned", "CatBoost · настройка"),
+    "Gradient Boosting": ("gradient_boosting", "Gradient Boosting"),
+    "Random Forest": ("rf_max_features", "Random Forest · max_features=0.7"),
+    "XGBoost": ("xgboost", "XGBoost"),
+    "LightGBM": ("lightgbm", "LightGBM"),
+    "Logistic Regression": ("logistic_c100", "Logistic Regression · C=100"),
+    "Decision Tree": ("decision_tree", "Decision Tree"),
+    "KNN": ("knn", "KNN · k=1"),
+    "DummyClassifier": ("dummy", "Dummy · most_frequent"),
+}
+additional_configs = [
+    ("Logistic Regression", "исходная · 03.05 · multinomial, C=1", "logistic_original", "Logistic Regression · исходная"),
+    ("Random Forest", "исходная · 03.05", "rf_original", "Random Forest · исходный"),
+    ("Random Forest", "сетка 03.07, строка 1 · настроенная", "rf_tuned", "Random Forest · сетка 03.07"),
+    ("CatBoost", "исходная · 03.05", "catboost_original", "CatBoost · исходный"),
+]
+history = []
+for row in ranking.to_dict("records"):
+    configuration_id, label = best_configs[row["algorithm"]]
+    history.append({**row, "configuration_id": configuration_id, "configuration_name": label})
+for algorithm, variant, configuration_id, label in additional_configs:
+    match = candidates.loc[candidates["algorithm"].eq(algorithm) & candidates["variant"].eq(variant)]
+    assert len(match) == 1, (algorithm, variant)
+    history.append({
+        **match.iloc[0].to_dict(), "configuration_id": configuration_id, "configuration_name": label,
+    })
+history = pd.DataFrame(history).rename(columns={"rank": "historical_algorithm_rank"})
+assert len(history) == 13 and history["configuration_id"].is_unique
+assert history.iloc[0]["configuration_id"] == final_id
+assert history["split"].eq("A").all() and history["cv_folds"].eq(5).all()
+assert history["comparability"].eq("comparable").all()
+
+final_params = dict(
+    depth=4, iterations=1000, learning_rate=0.1, l2_leaf_reg=3, random_seed=42,
+    verbose=False, allow_writing_files=False, thread_count="min(4, joblib.cpu_count())",
+)
+assert json.loads(history.iloc[0]["hyperparameters"]) == final_params
+
+model_types = {
+    "CatBoost": CatBoostClassifier,
+    "Gradient Boosting": GradientBoostingClassifier,
+    "Random Forest": RandomForestClassifier,
+    "XGBoost": XGBClassifier,
+    "LightGBM": LGBMClassifier,
+    "Logistic Regression": LogisticRegression,
+    "Decision Tree": DecisionTreeClassifier,
+    "KNN": KNeighborsClassifier,
+    "DummyClassifier": DummyClassifier,
+}
+linear_algorithms = {"Logistic Regression", "KNN"}
+
+def make_estimator(algorithm, saved_params):
+    params = json.loads(saved_params)
+    if algorithm == "Logistic Regression":
+        # Исторический lbfgs обучает multinomial при четырёх классах.
+        assert params.pop("scheme") == "multinomial"
+    if algorithm == "CatBoost" and params["thread_count"] == "min(4, joblib.cpu_count())":
+        params["thread_count"] = min(4, cpu_count())
+    estimator = model_types[algorithm](**params)
+    if algorithm in {"CatBoost", "DummyClassifier"}:
+        return estimator
+    preprocessor = make_linear_preprocessor if algorithm in linear_algorithms else make_tree_preprocessor
+    return Pipeline([("preprocessing", preprocessor("popularity")), ("model", estimator)])
+
+configs = [
+    (row, make_estimator(row.algorithm, row.hyperparameters))
+    for row in history.itertuples(index=False)
+]
+display(history[["configuration_id", "configuration_name", "cv_f1_macro_mean",
+                 "cv_f1_macro_std", "validation_f1_macro", "hyperparameters"]])
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 4
+Тип: markdown
+Номер выполнения: —
+## 2. Объединённая обучающая выборка и test
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 5
+Тип: code
+Номер выполнения: —
+target = "popularity_class"
+analysis_fields = ["name", "brand", "price", "reviews_count"]
+assert len(popularity_features) == len(set(popularity_features)) == 15
+assert popularity_features == [*price_features, "price"]
+assert set(popularity_features).isdisjoint({
+    target, "popularity_level", "reviews_count", "reviews_was_missing", "rating", "rating_count",
+})
+data_columns = list(dict.fromkeys(["sku", *popularity_features, target, *analysis_fields]))
+data = pd.read_csv(root / "data/processed/coffee_beans_eda.csv", usecols=data_columns,
+                   dtype={"sku": "string"}).set_index("sku")
+split = pd.read_csv(root / "data/splits/random_split.csv", dtype={"sku": "string"})
+assert data.index.is_unique and split["sku"].is_unique
+assert data.index.notna().all() and split["sku"].notna().all()
+assert set(split["split"]) == {"train", "validation", "test"}
+train_skus = split.loc[split["split"].eq("train"), "sku"]
+validation_skus = split.loc[split["split"].eq("validation"), "sku"]
+test_skus = split.loc[split["split"].eq("test"), "sku"]
+assert (len(train_skus), len(validation_skus), len(test_skus)) == (3537, 758, 758)
+fit_skus = pd.Index(pd.concat([train_skus, validation_skus], ignore_index=True))
+test_index = pd.Index(test_skus)
+assert len(fit_skus) == 4295 and fit_skus.is_unique and test_index.is_unique
+assert fit_skus.intersection(test_index).empty
+
+X_fit, X_test = (data.loc[index, popularity_features] for index in (fit_skus, test_index))
+y_fit, y_test = (data.loc[index, target] for index in (fit_skus, test_index))
+assert X_fit.shape == (4295, 15) and X_test.shape == (758, 15)
+assert X_fit.columns.tolist() == X_test.columns.tolist() == popularity_features
+for X, y in ((X_fit, y_fit), (X_test, y_test)):
+    assert X.index.equals(y.index)
+    assert y.notna().all() and sorted(y.unique()) == classes
+y_fit, y_test = y_fit.astype(int), y_test.astype(int)
+display(pd.DataFrame({"train + validation": y_fit.value_counts(), "test": y_test.value_counts()}).reindex(classes))
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 6
+Тип: markdown
+Номер выполнения: —
+## 3. Обучение и оценка 13 конфигураций
+
+Время обучения включает подготовку входов CatBoost и fit. Для sklearn-пайплайнов fit включает
+предобработку. Время предсказания включает подготовку входов CatBoost на test, predict и predict_proba.
+Вероятности сохраняются в порядке классов 0, 1, 2, 3. Исторический CV берётся из CSV.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 7
+Тип: code
+Номер выполнения: —
+metric_rows, prediction_blocks, class_rows = [], [], []
+confusion_matrices = {}
+macro = dict(labels=classes, average="macro", zero_division=0)
+
+for configuration, estimator in configs:
+    key = configuration.configuration_id
+    is_catboost = configuration.algorithm == "CatBoost"
+    fit_started = perf_counter()
+    if is_catboost:
+        estimator.fit(prepare_catboost(X_fit, "popularity"), y_fit, cat_features=categorical_features)
+    else:
+        estimator.fit(X_fit, y_fit)
+    fit_seconds = perf_counter() - fit_started
+
+    predict_started = perf_counter()
+    predict_input = prepare_catboost(X_test, "popularity") if is_catboost else X_test
+    raw_prediction = np.asarray(estimator.predict(predict_input)).ravel()
+    probabilities = np.asarray(estimator.predict_proba(predict_input))
+    predict_seconds = perf_counter() - predict_started
+
+    model_classes = np.asarray(estimator.classes_)
+    np.testing.assert_array_equal(np.sort(model_classes), classes)
+    assert raw_prediction.shape == (len(y_test),) and np.isin(raw_prediction, classes).all()
+    prediction = raw_prediction.astype(int)
+    assert probabilities.shape == (len(y_test), len(model_classes))
+    column_order = [model_classes.tolist().index(label) for label in classes]
+    probabilities = probabilities[:, column_order]
+    assert np.isfinite(probabilities).all() and ((0 <= probabilities) & (probabilities <= 1)).all()
+    np.testing.assert_allclose(probabilities.sum(axis=1), 1.0, rtol=1e-6, atol=1e-8)
+
+    metric_rows.append({
+        "configuration_id": key,
+        "test_f1_macro": f1_score(y_test, prediction, **macro),
+        "test_accuracy": accuracy_score(y_test, prediction),
+        "test_precision_macro": precision_score(y_test, prediction, **macro),
+        "test_recall_macro": recall_score(y_test, prediction, **macro),
+        "test_roc_auc_ovr_macro": roc_auc_score(
+            y_test, probabilities, labels=classes, multi_class="ovr", average="macro",
+        ),
+        "fit_seconds": fit_seconds,
+        "predict_seconds": predict_seconds,
+    })
+    block = pd.DataFrame({
+        "sku": y_test.index, "configuration_id": key, "algorithm": configuration.algorithm,
+        "is_final_model": key == final_id, "actual_class": y_test.to_numpy(),
+        "predicted_class": prediction,
+    })
+    block[probability_columns] = probabilities
+    prediction_blocks.append(block)
+
+    report = classification_report(y_test, prediction, labels=classes, output_dict=True, zero_division=0)
+    for label in classes:
+        class_stats = report[str(label)]
+        class_rows.append({
+            "configuration_id": key, "algorithm": configuration.algorithm, "class": label,
+            "precision": class_stats["precision"], "recall": class_stats["recall"],
+            "f1_score": class_stats["f1-score"], "support": int(class_stats["support"]),
+        })
+    matrix = confusion_matrix(y_test, prediction, labels=classes)
+    assert matrix.sum() == len(y_test)
+    confusion_matrices[key] = pd.DataFrame(
+        matrix, index=pd.Index(classes, name="Фактический класс"),
+        columns=pd.Index(classes, name="Предсказанный класс"),
+    )
+    print(configuration.configuration_name)
+
+historical_columns = [
+    "configuration_id", "configuration_name", "algorithm", "variant", "historical_algorithm_rank",
+    "hyperparameters", "cv_f1_macro_mean", "cv_f1_macro_std", "validation_f1_macro", "source_csv",
+]
+metrics = history[historical_columns].merge(pd.DataFrame(metric_rows), on="configuration_id", validate="1:1")
+metrics.insert(0, "is_final_model", metrics["configuration_id"].eq(final_id))
+predictions = pd.concat(prediction_blocks, ignore_index=True)
+per_class = pd.DataFrame(class_rows)
+assert len(metrics) == 13 and metrics["is_final_model"].sum() == 1
+assert len(predictions) == 13 * 758 and not predictions.duplicated(["sku", "configuration_id"]).any()
+assert len(per_class) == 13 * 4
+display(metrics.drop(columns=["hyperparameters", "source_csv"]).round(6))
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 8
+Тип: markdown
+Номер выполнения: —
+## 4. Отчёты по классам и анализ ошибок
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 9
+Тип: code
+Номер выполнения: —
+for row in metrics.itertuples(index=False):
+    key = row.configuration_id
+    display(Markdown(f"### {row.configuration_name}"))
+    display(per_class.loc[per_class["configuration_id"].eq(key),
+                          ["class", "precision", "recall", "f1_score", "support"]].set_index("class").round(4))
+    display(confusion_matrices[key])
+
+final_predictions = predictions.loc[predictions["configuration_id"].eq(final_id)].copy()
+final_predictions["class_distance"] = (final_predictions["actual_class"] - final_predictions["predicted_class"]).abs()
+distance_counts = final_predictions["class_distance"].value_counts().reindex(classes, fill_value=0)
+correct = int(distance_counts[0])
+error_count = len(final_predictions) - correct
+adjacent_share = distance_counts[1] / error_count if error_count else np.nan
+within_one_share = (distance_counts[0] + distance_counts[1]) / len(final_predictions)
+
+errors = final_predictions.loc[final_predictions["class_distance"].gt(0)].copy()
+directions = (
+    errors.groupby(["actual_class", "predicted_class"]).size().rename("count").reset_index()
+    .sort_values(["count", "actual_class", "predicted_class"], ascending=[False, True, True])
+)
+error_summary = pd.DataFrame([
+    {"statistic": "test_size", "value": len(final_predictions)},
+    {"statistic": "correct_count", "value": correct},
+    {"statistic": "error_count", "value": error_count},
+    *[{"statistic": "distance_count", "class_distance": distance, "value": distance_counts[distance]}
+      for distance in classes],
+    {"statistic": "adjacent_share_of_errors", "value": adjacent_share},
+    {"statistic": "within_one_share_of_all", "value": within_one_share},
+    *[{"statistic": "error_direction_count", "actual_class": row.actual_class,
+       "predicted_class": row.predicted_class, "value": row.count}
+      for row in directions.itertuples(index=False)],
+])
+for column in ("class_distance", "actual_class", "predicted_class"):
+    error_summary[column] = error_summary[column].astype("Int64")
+error_summary.insert(0, "configuration_id", final_id)
+
+# Метаданные карточек, включая число отзывов, присоединяются после предсказаний.
+errors["predicted_class_probability"] = errors[probability_columns].to_numpy()[
+    np.arange(len(errors)), errors["predicted_class"].to_numpy()
+]
+errors = errors.merge(data[analysis_fields], left_on="sku", right_index=True, validate="1:1")
+errors = errors.sort_values(["predicted_class_probability", "sku"], ascending=[False, True])
+example_fields = [
+    "example_group", "position", "sku", *analysis_fields, "actual_class", "predicted_class",
+    "class_distance", "predicted_class_probability", *probability_columns,
+]
+error_examples = pd.concat([
+    errors.head(10).assign(example_group="most_confident_errors"),
+    errors.loc[errors["class_distance"].eq(3)].assign(example_group="class_0_vs_3"),
+], ignore_index=True)
+error_examples["position"] = error_examples.groupby("example_group").cumcount() + 1
+error_examples = error_examples[example_fields]
+display(error_summary)
+display(Markdown("**До 10 самых уверенных ошибок** по вероятности предсказанного класса."))
+display(error_examples.loc[error_examples["example_group"].eq("most_confident_errors")])
+display(Markdown("**Ошибки между классами 0 и 3.** Карточка может входить в обе подборки."))
+display(error_examples.loc[error_examples["example_group"].eq("class_0_vs_3")])
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 10
+Тип: markdown
+Номер выполнения: —
+## 5. Графики
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 11
+Тип: code
+Номер выполнения: —
+figures = reports / "figures" / "classification_final"
+figures.mkdir(parents=True, exist_ok=True)
+model_index = metrics.set_index("configuration_id")
+best_models = metrics.loc[metrics["historical_algorithm_rank"].notna()]
+top_ids = best_models["configuration_id"].head(3).tolist()
+labels = model_index["configuration_name"]
+primary_color = "#196e64"
+comparison_color = "#7088ad"
+
+def save_figure(fig, filename):
+    fig.tight_layout()
+    fig.savefig(figures / f"{filename}.png", dpi=200, bbox_inches="tight")
+    plt.show()
+    plt.close(fig)
+
+def draw_matrix(ax, key, *, normalized=False):
+    matrix = confusion_matrices[key]
+    if normalized:
+        matrix = matrix.div(matrix.sum(axis=1), axis=0)
+    sns.heatmap(matrix, ax=ax, annot=True, fmt=".1%" if normalized else "d",
+                cmap="Blues", vmin=0, vmax=1 if normalized else None,
+                cbar=False, square=True)
+    ax.set(title=labels[key], xlabel="Предсказанный класс", ylabel="Фактический класс")
+
+fig, ax = plt.subplots(figsize=(11, 6))
+ax.barh(metrics["configuration_name"], metrics["test_f1_macro"],
+        color=[primary_color if flag else comparison_color for flag in metrics["is_final_model"]])
+ax.invert_yaxis()
+ax.set(xlim=(0, 1), xlabel="Test F1-macro", ylabel="Конфигурация")
+save_figure(fig, "01_test_f1_macro")
+
+fig, ax = plt.subplots(figsize=(11, 6))
+positions = np.arange(len(metrics))
+ax.errorbar(metrics["cv_f1_macro_mean"], positions - 0.2, xerr=metrics["cv_f1_macro_std"],
+            fmt="o", capsize=3, label="CV, среднее ± SD")
+ax.scatter(metrics["validation_f1_macro"], positions, marker="s", label="Validation")
+ax.scatter(metrics["test_f1_macro"], positions + 0.2, marker="D", label="Test")
+ax.set(yticks=positions, yticklabels=metrics["configuration_name"], xlim=(0, 1),
+       xlabel="F1-macro", ylabel="Конфигурация")
+ax.invert_yaxis()
+ax.legend()
+save_figure(fig, "02_cv_validation_test_f1")
+
+test_metric_labels = {
+    "test_f1_macro": "F1-macro", "test_accuracy": "Accuracy",
+    "test_precision_macro": "Precision-macro", "test_recall_macro": "Recall-macro",
+    "test_roc_auc_ovr_macro": "ROC-AUC macro OvR",
+}
+fig, ax = plt.subplots(figsize=(12, 6))
+best_models.set_index("algorithm")[list(test_metric_labels)].rename(columns=test_metric_labels).plot.bar(ax=ax)
+ax.set(xlabel="Алгоритм", ylabel="Значение метрики на test", ylim=(0, 1.05))
+ax.tick_params(axis="x", labelrotation=25)
+ax.legend(ncol=3, loc="upper center", bbox_to_anchor=(0.5, 1.16))
+save_figure(fig, "03_best_algorithms_test_metrics")
+
+fig, ax = plt.subplots(figsize=(6, 5))
+draw_matrix(ax, final_id)
+save_figure(fig, "04_catboost_confusion_counts")
+
+fig, ax = plt.subplots(figsize=(6, 5))
+draw_matrix(ax, final_id, normalized=True)
+ax.set_title("CatBoost · доли внутри фактического класса")
+save_figure(fig, "05_catboost_confusion_normalized")
+
+fig, axes = plt.subplots(1, 3, figsize=(15, 5))
+for ax, key in zip(axes, top_ids):
+    draw_matrix(ax, key)
+save_figure(fig, "06_top_three_confusion_matrices")
+
+fig, ax = plt.subplots(figsize=(10, 5))
+class_f1 = per_class.pivot(index="class", columns="configuration_id", values="f1_score")
+class_f1[top_ids].rename(columns=labels.to_dict()).plot.bar(ax=ax)
+ax.set(xlabel="Фактический класс", ylabel="F1 по классу на test", ylim=(0, 1))
+ax.tick_params(axis="x", labelrotation=0)
+save_figure(fig, "07_top_three_f1_by_class")
+
+fig, ax = plt.subplots(figsize=(7, 6))
+for label, column in zip(classes, probability_columns):
+    positive = final_predictions["actual_class"].eq(label)
+    probability = final_predictions[column]
+    fpr, tpr, _ = roc_curve(positive, probability)
+    auc = roc_auc_score(positive, probability)
+    ax.plot(fpr, tpr, label=f"Класс {label} · AUC {auc:.4f}")
+ax.plot([0, 1], [0, 1], linestyle="--", color="gray")
+ax.set(xlabel="Доля ложноположительных (FPR)", ylabel="Доля истинноположительных (TPR)",
+       xlim=(0, 1), ylim=(0, 1.02), title="CatBoost · ROC OvR на test")
+ax.legend(loc="lower right")
+save_figure(fig, "08_catboost_roc_ovr")
+
+fig, ax = plt.subplots(figsize=(7, 5))
+bars = ax.bar(classes, distance_counts, color=primary_color)
+ax.bar_label(bars)
+ax.set(xticks=classes, xlabel="Абсолютное расстояние между классами", ylabel="Количество карточек")
+ax.margins(y=0.15)
+save_figure(fig, "09_catboost_class_distance")
+
+comparison_groups = [
+    ["logistic_original", "logistic_c100"],
+    ["rf_original", "rf_tuned", "rf_max_features"],
+    ["catboost_original", final_id],
+]
+fig, axes = plt.subplots(1, 3, figsize=(15, 5), sharey=True)
+for ax, keys in zip(axes, comparison_groups):
+    subset = model_index.loc[keys]
+    x = np.arange(len(keys))
+    ax.errorbar(x - 0.08, subset["cv_f1_macro_mean"], yerr=subset["cv_f1_macro_std"],
+                fmt="o", capsize=3, label="CV, среднее ± SD")
+    ax.scatter(x, subset["validation_f1_macro"], marker="s", label="Validation")
+    ax.scatter(x + 0.08, subset["test_f1_macro"], marker="D", label="Test")
+    ax.set(title=subset["algorithm"].iloc[0], xlabel="Конфигурация", ylim=(0, 1))
+    ax.set_xticks(x, [labels[key].split(" · ", 1)[1] for key in keys], rotation=15, ha="right")
+axes[0].set_ylabel("F1-macro")
+axes[-1].legend()
+save_figure(fig, "10_original_vs_tuned")
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 12
+Тип: markdown
+Номер выполнения: —
+## 6. Сохранение результатов
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 13
+Тип: code
+Номер выполнения: —
+outputs = {
+    "metrics": metrics,
+    "predictions": predictions,
+    "per_class": per_class,
+    "error_summary": error_summary,
+    "error_examples": error_examples,
+}
+for name, frame in outputs.items():
+    path = reports / f"{output_prefix}{name}.csv"
+    frame.to_csv(path, index=False, encoding="utf-8", na_rep="")
+    print(f"{path.relative_to(root)} — {len(frame)} строк")
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 14
+Тип: markdown
+Номер выполнения: —
+## 7. Итоговые выводы по фактическим результатам
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 15
+Тип: code
+Номер выполнения: —
+primary = model_index.loc[final_id]
+summary_lines = [
+    f"**Финальная модель по CV — {primary['configuration_name']}.** "
+    f"Test F1-macro {primary['test_f1_macro']:.6f}, Accuracy {primary['test_accuracy']:.6f}, "
+    f"Precision-macro {primary['test_precision_macro']:.6f}, Recall-macro {primary['test_recall_macro']:.6f}, "
+    f"ROC-AUC macro OvR {primary['test_roc_auc_ovr_macro']:.6f}.",
+    f"Исторический CV F1-macro {primary['cv_f1_macro_mean']:.6f} "
+    f"(SD {primary['cv_f1_macro_std']:.6f}), Validation F1-macro {primary['validation_f1_macro']:.6f}.",
+    f"Правильных предсказаний {correct} из {len(final_predictions)}, ошибок {error_count}, "
+    f"отклонений не более одного класса {within_one_share:.2%}. "
+    f"Ошибок между классами 0 и 3 — {distance_counts[3]}.",
+]
+if error_count:
+    highest_count = directions["count"].max()
+    common_directions = directions.loc[directions["count"].eq(highest_count)]
+    common_text = ", ".join(
+        f"{row.actual_class} → {row.predicted_class}"
+        for row in common_directions.itertuples(index=False)
+    )
+    summary_lines.append(
+        f"Доля соседних классов среди ошибок {adjacent_share:.2%}. "
+        f"Самые частые направления ошибок — {common_text}, по {highest_count}."
+    )
+
+comparisons = [
+    ("Logistic Regression, C=100 к исходной", "logistic_c100", "logistic_original"),
+    ("Random Forest 03.07 к исходному", "rf_tuned", "rf_original"),
+    ("Random Forest max_features=0.7 к конфигурации 03.07", "rf_max_features", "rf_tuned"),
+    ("CatBoost настроенный к исходному", final_id, "catboost_original"),
+]
+summary_lines.append("Изменения F1-macro для заранее заданных пар.")
+for label, new_key, old_key in comparisons:
+    change = (
+        model_index.loc[new_key, ["cv_f1_macro_mean", "test_f1_macro"]]
+        - model_index.loc[old_key, ["cv_f1_macro_mean", "test_f1_macro"]]
+    )
+    summary_lines.append(f"- {label} — CV {change['cv_f1_macro_mean']:+.6f}, Test {change['test_f1_macro']:+.6f}.")
+display(Markdown("\n\n".join(summary_lines)))
+--- Сохранённые выводы ---
+(нет)

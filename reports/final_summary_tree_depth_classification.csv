@@ -1,0 +1,17 @@
+max_depth,criterion,train_f1_macro_mean,cv_f1_macro_mean,cv_f1_macro_std,source
+2,gini,0.3088565342286729,0.2957881507845434,0.01785572691769505,reports/popularity_classification_tree_depth.csv
+4,gini,0.4281315983125095,0.4114802940172756,0.013784441384376981,reports/popularity_classification_tree_depth.csv
+6,gini,0.49234038436729594,0.45889859464604577,0.02005615080480761,reports/popularity_classification_tree_depth.csv
+8,gini,0.553387584422848,0.5075439514502013,0.013115687540808517,reports/popularity_classification_tree_depth.csv
+10,gini,0.6044762855549612,0.5333400106142904,0.016700124053751618,reports/popularity_classification_tree_depth.csv
+15,gini,0.733590964249623,0.577864630709087,0.018327470587437486,reports/popularity_classification_tree_depth.csv
+20,gini,0.8399128007849832,0.6314999337019492,0.015264669367617681,reports/popularity_classification_tree_depth.csv
+None,gini,0.997699934275116,0.6856726911322616,0.021487162999054326,reports/popularity_classification_tree_depth.csv
+2,entropy,0.28308038331685925,0.27666487555564934,0.022168662581898115,reports/popularity_classification_tree_depth.csv
+4,entropy,0.40014615747414506,0.3859832405722125,0.023899565589191433,reports/popularity_classification_tree_depth.csv
+6,entropy,0.48639514993518657,0.4485011947665104,0.02050826398215609,reports/popularity_classification_tree_depth.csv
+8,entropy,0.5522879277302206,0.4987864933140336,0.016524147772001823,reports/popularity_classification_tree_depth.csv
+10,entropy,0.5977113950491847,0.5245512605797633,0.02141619288033832,reports/popularity_classification_tree_depth.csv
+15,entropy,0.7377074431847641,0.5809970297229953,0.02596877309442428,reports/popularity_classification_tree_depth.csv
+20,entropy,0.8500681466117269,0.6193172521430673,0.02101521868367759,reports/popularity_classification_tree_depth.csv
+None,entropy,0.997699934275116,0.6629545473367515,0.014186935617090609,reports/popularity_classification_tree_depth.csv

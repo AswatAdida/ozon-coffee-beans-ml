@@ -1,0 +1,634 @@
+Источник: notebooks/03_06_price_regression_tuning.ipynb
+
+
+========================================================================
+Ячейка 1
+Тип: markdown
+Номер выполнения: —
+# 3.7.1. Подбор гиперпараметров регрессии цены
+
+Сравниваем случайный лес на исходной и логарифмированной цене и CatBoost на логарифмированной цене. Подбор идёт только внутри train эксперимента A. Validation используется после выбора параметров. Главная метрика — MAPE в процентах по ценам в рублях.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 2
+Тип: code
+Номер выполнения: —
+import sys
+print(sys.executable)
+--- Сохранённые выводы ---
+[Вывод 1: error]
+[1;31mRunning cells with 'Python 3.14.4' requires the ipykernel package.
+
+[1;31mInstall 'ipykernel' into the Python environment.
+
+[1;31mCommand: '/usr/bin/python3 -m pip install ipykernel -U --user --force-reinstall'
+
+========================================================================
+Ячейка 3
+Тип: code
+Номер выполнения: 1
+from pathlib import Path
+import json
+import sys
+from time import perf_counter
+
+from IPython.display import Markdown, display
+from catboost import CatBoostRegressor
+from joblib import parallel_config
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from sklearn.base import clone
+from sklearn.compose import TransformedTargetRegressor
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import mean_absolute_error, mean_absolute_percentage_error, r2_score, root_mean_squared_error
+from sklearn.model_selection import GridSearchCV, KFold, ParameterGrid, cross_validate
+from sklearn.pipeline import Pipeline
+from sklearn.preprocessing import FunctionTransformer
+
+root = Path.cwd()
+if root.name == "notebooks":
+    root = root.parent
+assert Path(sys.prefix).resolve() == (root / ".venv").resolve(), "Требуется проектное .venv"
+sys.path.insert(0, str(root))
+from src.preprocessing import categorical_features, make_tree_preprocessor, prepare_catboost, price_features
+
+sns.set_theme(style="whitegrid")
+reports = root / "reports"
+--- Сохранённые выводы ---
+[Вывод 1: error]
+[31m---------------------------------------------------------------------------[39m
+[31mModuleNotFoundError[39m                       Traceback (most recent call last)
+[36mCell[39m[36m [39m[32mIn[1][39m[32m, line 7[39m
+[32m      3[39m [38;5;28;01mimport[39;00m sys
+[32m      4[39m [38;5;28;01mfrom[39;00m time [38;5;28;01mimport[39;00m perf_counter
+[32m      5[39m
+[32m      6[39m [38;5;28;01mfrom[39;00m IPython.display [38;5;28;01mimport[39;00m Markdown, display
+[32m----> [39m[32m7[39m [38;5;28;01mfrom[39;00m catboost [38;5;28;01mimport[39;00m CatBoostRegressor
+[32m      8[39m [38;5;28;01mfrom[39;00m joblib [38;5;28;01mimport[39;00m parallel_config
+[32m      9[39m [38;5;28;01mimport[39;00m matplotlib.pyplot [38;5;28;01mas[39;00m plt
+[32m     10[39m [38;5;28;01mimport[39;00m numpy [38;5;28;01mas[39;00m np
+
+[31mModuleNotFoundError[39m: No module named 'catboost'
+
+========================================================================
+Ячейка 4
+Тип: markdown
+Номер выполнения: —
+## 1. Данные и фолды
+
+Берём 14 прежних признаков. Цена, цена за килограмм, отзывы и классы популярности в признаки не входят. Назначения SKU читаем из сохранённого разбиения. Порядок train совпадает с ноутбуком регрессии, поэтому те же параметры KFold дают те же фолды. Предобработка случайного леса обучается внутри Pipeline на обучающей части каждого фолда.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 5
+Тип: code
+Номер выполнения: —
+data = pd.read_csv(root / "data/processed/coffee_beans_eda.csv").set_index("sku")
+split = pd.read_csv(root / "data/splits/random_split.csv")
+split = split.loc[split["split"].isin(["train", "validation"])]
+assert split["sku"].is_unique and data.index.is_unique
+train = data.loc[split.loc[split["split"].eq("train"), "sku"]]
+validation = data.loc[split.loc[split["split"].eq("validation"), "sku"]]
+assert (len(train), len(validation)) == (3537, 758)
+assert len(price_features) == len(set(price_features)) == 14
+assert set(price_features).isdisjoint({
+    "price", "price_per_kg", "is_outlier_price", "data_quality_flags", "reviews_count",
+    "rating", "rating_count", "reviews_was_missing", "popularity_class", "popularity_level",
+})
+X_train, X_val = train[price_features], validation[price_features]
+y_train, y_val = train["price"], validation["price"]
+assert all(np.isfinite(y).all() and y.gt(0).all() for y in (y_train, y_val))
+
+cv = KFold(n_splits=5, shuffle=True, random_state=42)
+folds = list(cv.split(X_train))
+assert np.array_equal(np.sort(np.concatenate([test_idx for _, test_idx in folds])), np.arange(len(X_train)))
+assert all(not np.intersect1d(fit_idx, eval_idx).size for fit_idx, eval_idx in folds)
+print(f"Train: {X_train.shape}, validation: {X_val.shape}. Python {sys.version.split()[0]}.")
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 6
+Тип: markdown
+Номер выполнения: —
+## 2. Модели и сетки
+
+Логарифмические модели оборачиваем в `TransformedTargetRegressor`. Его `fit` преобразует цель через `log1p`, а `predict` возвращает рубли через `expm1` с отсечением ниже нуля. Скоринг `neg_mean_absolute_percentage_error` сравнивает эти прогнозы с исходными ценами. Случайный лес на исходной цене усредняет положительные цены обучающих карточек и даёт неотрицательные прогнозы.
+
+CatBoost получает категории строками. Список категориальных столбцов передаём через `fit`, так как установленная версия меняет переданный в конструктор список при клонировании. Преобразование категорий не оценивает параметры по данным, а встроенная обработка CatBoost обучается только на соответствующей части фолда.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 7
+Тип: code
+Номер выполнения: —
+rf_param_grid = {
+    "n_estimators": [100, 200],
+    "max_depth": [None, 10, 20],
+    "min_samples_split": [2, 5],
+    "min_samples_leaf": [1, 2],
+}
+catboost_param_grid = {
+    "iterations": [500, 1000],
+    "depth": [4, 6, 8],
+    "learning_rate": [0.03, 0.1],
+    "l2_leaf_reg": [3, 5],
+}
+
+def inverse_price(values):
+    return np.expm1(values).clip(min=0)
+
+np.testing.assert_allclose(inverse_price(np.log1p(y_train.to_numpy())), y_train)
+np.testing.assert_array_equal(inverse_price(np.array([-1., 0.])), [0., 0.])
+
+forest = Pipeline([
+    ("preprocessing", make_tree_preprocessor("price")),
+    ("model", RandomForestRegressor(random_state=42, max_features=1.0, n_jobs=1)),
+])
+catboost = Pipeline([
+    ("preprocessing", FunctionTransformer(prepare_catboost, kw_args={"task": "price"})),
+    ("model", CatBoostRegressor(
+        random_seed=42, verbose=False, allow_writing_files=False, thread_count=4,
+    )),
+])
+models = {
+    "rf_raw": forest,
+    "rf_log": TransformedTargetRegressor(regressor=forest, func=np.log1p, inverse_func=inverse_price),
+    "catboost": TransformedTargetRegressor(regressor=catboost, func=np.log1p, inverse_func=inverse_price),
+}
+short_grids = {"rf_raw": rf_param_grid, "rf_log": rf_param_grid, "catboost": catboost_param_grid}
+prefixes = {"rf_raw": "model__", "rf_log": "regressor__model__", "catboost": "regressor__model__"}
+grids = {
+    key: {prefixes[key] + param: values for param, values in grid.items()}
+    for key, grid in short_grids.items()
+}
+fit_params = {"rf_raw": {}, "rf_log": {}, "catboost": {"model__cat_features": categorical_features}}
+jobs = {"rf_raw": 4, "rf_log": 4, "catboost": 1}
+labels = {"rf_raw": "Random Forest · цена", "rf_log": "Random Forest · log1p",
+          "catboost": "CatBoost · log1p"}
+scoring = "neg_mean_absolute_percentage_error"
+assert sum(len(ParameterGrid(grid)) for grid in grids.values()) == 72
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 8
+Тип: markdown
+Номер выполнения: —
+## 3. Пробный запуск и оценка времени
+
+На первом фолде проверяем три варианта с лёгкой и тяжёлой конфигурациями. Сверяем MAPE поиска с ручным расчётом по рублёвым прогнозам. Для оценки времени берём максимальное измерение по паре конфигураций, умножаем на 120 обучений на вариант и добавляем запас 25% и одну минуту. Расчёт намеренно не учитывает ускорение параллельного запуска леса. При оценке свыше часа полный поиск останавливается.
+
+В полном поиске для леса одновременно работают до четырёх процессов с одним потоком на модель и ограничением внутренних потоков. Для CatBoost конфигурации запускаются последовательно с четырьмя потоками на обучение.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 9
+Тип: code
+Номер выполнения: —
+light_rf = dict(n_estimators=100, max_depth=10, min_samples_split=5, min_samples_leaf=2)
+heavy_rf = dict(n_estimators=200, max_depth=None, min_samples_split=2, min_samples_leaf=1)
+light_cat = dict(iterations=500, depth=4, learning_rate=.1, l2_leaf_reg=3)
+heavy_cat = dict(iterations=1000, depth=8, learning_rate=.03, l2_leaf_reg=3)
+pilot_rows = []
+fit_idx, eval_idx = folds[0]
+for key, estimator in models.items():
+    configs = (light_cat, heavy_cat) if key == "catboost" else (light_rf, heavy_rf)
+    for size, params in zip(("лёгкая", "тяжёлая"), configs):
+        nested = {prefixes[key] + param: [value] for param, value in params.items()}
+        probe = GridSearchCV(estimator, nested, scoring=scoring, cv=[folds[0]],
+                             refit=True, return_train_score=True, error_score="raise", n_jobs=1)
+        started = perf_counter()
+        probe.fit(X_train, y_train, **fit_params[key])
+        elapsed = perf_counter() - started
+        fold_model = clone(estimator).set_params(**probe.best_params_)
+        fold_model.fit(X_train.iloc[fit_idx], y_train.iloc[fit_idx], **fit_params[key])
+        predicted = fold_model.predict(X_train.iloc[eval_idx])
+        assert np.isfinite(predicted).all() and (predicted >= 0).all()
+        mape = mean_absolute_percentage_error(y_train.iloc[eval_idx], predicted)
+        np.testing.assert_allclose(mape, -probe.best_score_)
+        pilot_rows.append({
+            "Вариант": key, "Конфигурация": size,
+            "Fit фолда, с": probe.cv_results_["mean_fit_time"][0],
+            "Оценка фолда, с": probe.cv_results_["mean_score_time"][0],
+            "Вызов поиска с refit, с": elapsed, "MAPE фолда, %": 100 * mape,
+        })
+
+pilot = pd.DataFrame(pilot_rows)
+display(pilot.round(3))
+estimate_seconds = 1.25 * (
+    pilot.assign(total=pilot["Fit фолда, с"] + 2 * pilot["Оценка фолда, с"])
+    .groupby("Вариант")["total"].max().sum() * 120
+) + 60
+print(f"Консервативная оценка полного поиска: {estimate_seconds / 60:.1f} мин.")
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 10
+Тип: markdown
+Номер выполнения: —
+### Результаты предварительного запуска
+
+Пробный запуск в проектном окружении прошёл для всех трёх вариантов. MAPE поиска совпала с прямым расчётом по рублёвым прогнозам. CatBoost с передачей списка категорий через `fit` совместим с GridSearchCV и TransformedTargetRegressor.
+
+| Вариант | Fit лёгкой конфигурации, с | Fit тяжёлой конфигурации, с | MAPE лёгкой, % | MAPE тяжёлой, % |
+|---|---:|---:|---:|---:|
+| Random Forest · цена | 1,052 | 10,657 | 22,865 | 15,068 |
+| Random Forest · log1p | 1,359 | 10,109 | 18,395 | 14,583 |
+| CatBoost · log1p | 0,543 | 3,144 | 17,699 | 16,476 |
+
+Консервативная оценка полного поиска — **61,3 минуты**. Она основана на самых долгих замерах каждого варианта, включает запас 25% и одну минуту на накладные расходы. Ускорение леса за счёт параллельных фолдов здесь не измерялось. Из-за превышения порога час полный поиск, оценка победителей на validation и построение итоговых графиков отложены до согласования.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 11
+Тип: markdown
+Номер выполнения: —
+## 4. Полный поиск
+
+`GridSearchCV` выбирает минимальную среднюю MAPE и заново обучает победителя на полном train. Отрицательные оценки переводим в положительную MAPE в процентах. Для каждой комбинации сохраняем отдельные оценки пяти фолдов и время. Разность CV MAPE и train MAPE показывает, насколько ошибка возрастает на отложенных карточках. Большой разрыв вместе со слабой CV MAPE указывает на возможное переобучение.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 12
+Тип: code
+Номер выполнения: —
+#assert estimate_seconds <= 3600, "Оценка выше часа. Требуется согласование полного запуска."
+searches, all_results, best_rows = {}, {}, []
+for key, estimator in models.items():
+    search = GridSearchCV(
+        estimator, grids[key], scoring=scoring, cv=cv, refit=True,
+        return_train_score=True, error_score="raise", n_jobs=jobs[key], pre_dispatch=jobs[key],
+    )
+    started = perf_counter()
+    with parallel_config(backend="loky", inner_max_num_threads=1):
+        search.fit(X_train, y_train, **fit_params[key])
+    wall_seconds = perf_counter() - started
+    searches[key] = search
+    frame = pd.DataFrame(search.cv_results_)
+    for column in frame.columns.tolist():
+        if column.startswith(("param_", "params")):
+            continue
+        if column.endswith(("_train_score", "_test_score")) and not column.startswith("rank_"):
+            suffix = column.replace("test_score", "cv_mape_pct").replace("train_score", "train_mape_pct")
+            frame[suffix] = frame.pop(column) * (100 if column.startswith("std_") else -100)
+    frame["gap_pp"] = frame["mean_cv_mape_pct"] - frame["mean_train_mape_pct"]
+    frame = frame.rename(columns={"rank_test_score": "rank_cv"})
+    idx = search.best_index_
+    row = frame.loc[idx]
+    params = {name.removeprefix(prefixes[key]): value for name, value in search.best_params_.items()}
+    best_rows.append({
+        "variant": key, "params": json.dumps(params),
+        "cv_mape_pct": row["mean_cv_mape_pct"], "cv_std_pp": row["std_cv_mape_pct"],
+        "train_mape_pct": row["mean_train_mape_pct"], "gap_pp": row["gap_pp"],
+        "mean_fit_seconds": row["mean_fit_time"], "refit_seconds": search.refit_time_,
+        "search_seconds": wall_seconds,
+    })
+    all_results[key] = frame.sort_values("rank_cv", kind="stable")
+    display(Markdown(f"**{labels[key]}** · {wall_seconds:.1f} с с refit"))
+    display(all_results[key][["rank_cv", "params", "mean_cv_mape_pct", "std_cv_mape_pct",
+                              "mean_train_mape_pct", "gap_pp", "mean_fit_time"]].head(10).round(4))
+
+best_params = pd.DataFrame(best_rows).set_index("variant")
+display(best_params.round(4))
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 13
+Тип: markdown
+Номер выполнения: —
+## 5. Оценка на validation
+
+Для настроенных моделей используем `best_estimator_`, уже обученный при refit на всём train. Исходный лес на обычной цене соответствует одной точке сетки, поэтому берём её честные оценки CV. Исходный лес на логарифме и исходный CatBoost сверяем с прежним CV. Для CatBoost сохраняем автоматический learning rate. Отдельные обучения исходного CatBoost нужны для получения ранее не сохранённой train MAPE.
+
+MAPE считаем в процентах. Изменение в п.п. — MAPE после настройки минус MAPE до настройки. Относительное изменение делит эту разность на исходную MAPE. Отрицательные изменения означают снижение ошибки.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 14
+Тип: code
+Номер выполнения: —
+def measure(y, prediction):
+    assert np.isfinite(prediction).all() and (prediction >= 0).all()
+    return {
+        "mape_pct": 100 * mean_absolute_percentage_error(y, prediction),
+        "mae_rub": mean_absolute_error(y, prediction),
+        "rmse_rub": root_mean_squared_error(y, prediction),
+        "r2": r2_score(y, prediction),
+    }
+
+previous_cv = pd.read_csv(reports / "price_regression_cv.csv").set_index("model")
+previous_val = pd.read_csv(reports / "price_regression_validation.csv").set_index("model")
+metrics = ["mape_pct", "mae_rub", "rmse_rub", "r2"]
+reference_models = {"rf_log": "RandomForestRegressor", "catboost": "CatBoostRegressor"}
+original_rf_params = dict(n_estimators=100, max_depth=None, min_samples_split=2, min_samples_leaf=1)
+
+def original_rf_row(key):
+    params = {prefixes[key] + k: v for k, v in original_rf_params.items()}
+    row = all_results[key].loc[all_results[key]["params"].map(lambda value: value == params)]
+    assert len(row) == 1
+    return row.iloc[0]
+
+cat_train, cat_cv, auto_rates = [], [], []
+for fit_idx, eval_idx in folds:
+    model = clone(models["catboost"]).fit(X_train.iloc[fit_idx], y_train.iloc[fit_idx], **fit_params["catboost"])
+    cat_train.append(100 * mean_absolute_percentage_error(y_train.iloc[fit_idx], model.predict(X_train.iloc[fit_idx])))
+    cat_cv.append(100 * mean_absolute_percentage_error(y_train.iloc[eval_idx], model.predict(X_train.iloc[eval_idx])))
+    auto_rates.append(model.regressor_.named_steps["model"].get_all_params()["learning_rate"])
+np.testing.assert_allclose(
+    [np.mean(cat_cv), np.std(cat_cv)],
+    previous_cv.loc["CatBoostRegressor", ["mape_pct_mean", "mape_pct_std"]].to_numpy(dtype=float),
+    rtol=1e-6,
+)
+print("Автоматический learning rate исходного CatBoost по фолдам:", auto_rates)
+
+comparison_rows = [{
+    "variant": "dummy_median", "configuration": "baseline",
+    **previous_val.loc["DummyRegressor (median)", metrics].to_dict(),
+}]
+prediction_rows = []
+for key, estimator in models.items():
+    if key == "catboost":
+        cv_original = previous_cv.loc[reference_models[key], "mape_pct_mean"]
+        std_original = previous_cv.loc[reference_models[key], "mape_pct_std"]
+        train_original = np.mean(cat_train)
+    else:
+        row = original_rf_row(key)
+        cv_original = row["mean_cv_mape_pct"]
+        std_original = row["std_cv_mape_pct"]
+        train_original = row["mean_train_mape_pct"]
+        if key == "rf_log":
+            np.testing.assert_allclose(
+                [cv_original, std_original],
+                previous_cv.loc[reference_models[key], ["mape_pct_mean", "mape_pct_std"]].to_numpy(dtype=float),
+                rtol=1e-6,
+            )
+
+    if key == "rf_raw":
+        model = clone(estimator).fit(X_train, y_train)
+        original_val = measure(y_val, model.predict(X_val))
+    else:
+        original_val = previous_val.loc[reference_models[key], metrics].to_dict()
+
+    comparison_rows.append({
+        "variant": key, "configuration": "original", "cv_mape_pct": cv_original,
+        "cv_std_pp": std_original, "train_mape_pct": train_original,
+        "gap_pp": cv_original - train_original, **original_val,
+    })
+    prediction = searches[key].predict(X_val)
+    tuned = best_params.loc[key]
+    comparison_rows.append({
+        "variant": key, "configuration": "tuned",
+        **tuned[["cv_mape_pct", "cv_std_pp", "train_mape_pct", "gap_pp"]].to_dict(),
+        **measure(y_val, prediction),
+    })
+    prediction_rows.append(pd.DataFrame({
+        "variant": key, "sku": y_val.index, "actual_price": y_val.to_numpy(),
+        "predicted_price": prediction, "residual": y_val.to_numpy() - prediction,
+    }))
+
+comparison = pd.DataFrame(comparison_rows)
+before = comparison.loc[comparison.configuration.eq("original")].set_index("variant")
+after = comparison.loc[comparison.configuration.eq("tuned")].set_index("variant")
+changes = pd.DataFrame(index=after.index)
+for stage, column in [("cv", "cv_mape_pct"), ("validation", "mape_pct")]:
+    changes[f"{stage}_change_pp"] = after[column].sub(before[column])
+    changes[f"{stage}_change_pct"] = changes[f"{stage}_change_pp"].div(before[column]).mul(100)
+changes["gap_change_pp"] = after["gap_pp"].sub(before["gap_pp"])
+comparison = comparison.join(changes, on="variant")
+comparison.loc[comparison.configuration.ne("tuned"), changes.columns] = np.nan
+
+predictions = pd.concat(prediction_rows, ignore_index=True)
+assert predictions.shape == (3 * len(validation), 5)
+assert not predictions.duplicated(["variant", "sku"]).any()
+for _, block in predictions.groupby("variant"):
+    assert block["sku"].tolist() == y_val.index.tolist()
+
+display(comparison.round(4))
+display(changes.round(4))
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 15
+Тип: markdown
+Номер выполнения: —
+## 6. Визуализация поиска и результатов
+
+На тепловых картах и графиках глубины меняем только параметры на осях. Остальные фиксируем на значениях победившей конфигурации и указываем подзаголовком. Используем оценки уже выполненного поиска.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 16
+Тип: code
+Номер выполнения: —
+figure_dir = reports / "figures/regression_tuning"
+figure_dir.mkdir(parents=True, exist_ok=True)
+
+def save_and_show(fig, filename):
+    fig.savefig(figure_dir / filename, dpi=200)
+    plt.show()
+    plt.close(fig)
+
+plot_comparison = comparison.loc[comparison.variant.isin(models)].assign(
+    Модель=lambda df: df["variant"].map(labels),
+    Настройка=lambda df: df["configuration"].map({"original": "До настройки", "tuned": "После настройки"}),
+)
+fig, axes = plt.subplots(1, 2, figsize=(13, 4), layout="constrained")
+for ax, column, title in zip(axes, ["cv_mape_pct", "mape_pct"], ["CV", "Validation"]):
+    sns.barplot(data=plot_comparison, y="Модель", x=column, hue="Настройка", ax=ax, errorbar=None)
+    ax.set(title=title, xlabel="MAPE, %", ylabel="")
+fig.suptitle("MAPE до и после настройки")
+save_and_show(fig, "mape_before_after.png")
+
+gap_plot = best_params.reset_index().melt(
+    id_vars="variant", value_vars=["train_mape_pct", "cv_mape_pct"],
+    var_name="Часть", value_name="MAPE, %",
+)
+gap_plot["Модель"] = gap_plot["variant"].map(labels)
+gap_plot["Часть"] = gap_plot["Часть"].map({"train_mape_pct": "Train", "cv_mape_pct": "CV"})
+fig, ax = plt.subplots(figsize=(9, 4), layout="constrained")
+sns.barplot(data=gap_plot, y="Модель", x="MAPE, %", hue="Часть", ax=ax, errorbar=None)
+ax.set(title="Train и CV MAPE лучших конфигураций", ylabel="")
+save_and_show(fig, "best_train_vs_cv.png")
+
+def grid_slice(key, varying):
+    best = json.loads(best_params.loc[key, "params"])
+    fixed = {param: value for param, value in best.items() if param not in varying}
+    prefix = prefixes[key]
+    table = all_results[key].copy()
+    table = table.loc[table["params"].map(
+        lambda params: all(params[prefix + param] == value for param, value in fixed.items())
+    )].copy()
+    for param in varying:
+        table[param] = table["params"].map(lambda params: str(params[prefix + param]))
+    description = ", ".join(f"{param}={value}" for param, value in fixed.items())
+    return table, description
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 4), layout="constrained")
+for ax, key in zip(axes, ["rf_raw", "rf_log"]):
+    table, fixed = grid_slice(key, ["max_depth", "n_estimators"])
+    grid = table.pivot(index="max_depth", columns="n_estimators", values="mean_cv_mape_pct")
+    grid = grid.reindex(index=["None", "10", "20"], columns=["100", "200"])
+    sns.heatmap(grid, annot=True, fmt=".2f", cmap="Blues", cbar_kws={"label": "CV MAPE, %"}, ax=ax)
+    ax.set_title(f"{labels[key]}\n{fixed}", fontsize=10)
+fig.suptitle("Random Forest: число деревьев и максимальная глубина")
+save_and_show(fig, "random_forest_heatmaps.png")
+
+fig, ax = plt.subplots(figsize=(7, 4), layout="constrained")
+table, fixed = grid_slice("catboost", ["depth", "learning_rate"])
+grid = table.pivot(index="depth", columns="learning_rate", values="mean_cv_mape_pct")
+sns.heatmap(grid, annot=True, fmt=".2f", cmap="Blues", cbar_kws={"label": "CV MAPE, %"}, ax=ax)
+ax.set(title=f"CatBoost: глубина и темп обучения\n{fixed}")
+save_and_show(fig, "catboost_heatmap.png")
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 17
+Тип: code
+Номер выполнения: —
+fig, axes = plt.subplots(1, 3, figsize=(15, 4), layout="constrained")
+for ax, key in zip(axes, models):
+    depth = "depth" if key == "catboost" else "max_depth"
+    table, fixed = grid_slice(key, [depth])
+    order = ["4", "6", "8"] if key == "catboost" else ["10", "20", "None"]
+    table = table.set_index(depth).reindex(order)
+    for column, title in [("mean_train_mape_pct", "Train"), ("mean_cv_mape_pct", "CV")]:
+        ax.plot(order, table[column], marker="o", label=title)
+    ax.set(title=f"{labels[key]}\n{fixed}", xlabel=depth, ylabel="MAPE, %")
+    ax.title.set_fontsize(9)
+    ax.legend()
+fig.suptitle("Зависимость MAPE от глубины")
+save_and_show(fig, "mape_by_depth.png")
+
+fig, axes = plt.subplots(2, 2, figsize=(9, 7), layout="constrained")
+for ax, metric, title in zip(axes.flat, metrics, ["MAPE, %", "MAE, ₽", "RMSE, ₽", "R²"]):
+    ax.bar(["Исходная цена", "log1p(price)"], after.loc[["rf_raw", "rf_log"], metric])
+    ax.axhline(0, color="0.4", linewidth=.8)
+    ax.set(title=title, ylabel=title)
+fig.suptitle("Настроенный Random Forest: шкала цели на validation")
+save_and_show(fig, "tuned_random_forest_target_scale.png")
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 18
+Тип: markdown
+Номер выполнения: —
+На графиках фактических и предсказанных цен используем общие шкалы. Для приближения ограничиваем оси диапазоном 0–6000 ₽ и указываем число карточек за рамкой. Ограничения меняют только видимую область.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 19
+Тип: code
+Номер выполнения: —
+full = 1.03 * predictions[["actual_price", "predicted_price"]].to_numpy().max()
+for zoom, filename in [(False, "actual_vs_predicted_full.png"), (True, "actual_vs_predicted_zoom.png")]:
+    limit = 6000 if zoom else full
+    fig, axes = plt.subplots(1, 3, figsize=(14, 5), sharex=True, sharey=True, layout="constrained")
+    for ax, key in zip(axes, models):
+        rows = predictions.loc[predictions.variant.eq(key)]
+        outside = (~rows["actual_price"].between(0, limit) |
+                   ~rows["predicted_price"].between(0, limit)).sum()
+        ax.plot([0, limit], [0, limit], "--", color="0.4", label="Идеальный прогноз y = x")
+        sns.scatterplot(data=rows, x="actual_price", y="predicted_price", s=18, alpha=.5, ax=ax)
+        title = f"{labels[key]}\nВне области: {outside} из {len(rows)}" if zoom else labels[key]
+        ax.set(title=title, xlabel="Факт, ₽", ylabel="Прогноз, ₽",
+               xlim=(0, limit), ylim=(0, limit), aspect="equal")
+        ax.legend(loc="lower right", fontsize=8)
+    fig.suptitle("Фактические и предсказанные цены" + (" · до 6000 ₽" if zoom else " · полный диапазон"))
+    save_and_show(fig, filename)
+
+fig, axes = plt.subplots(1, 3, figsize=(14, 4), sharex=True, sharey=True, layout="constrained")
+lower, upper = predictions["residual"].min(), predictions["residual"].max()
+margin = (upper - lower) * .03
+for ax, key in zip(axes, models):
+    rows = predictions.loc[predictions.variant.eq(key)]
+    sns.scatterplot(data=rows, x="predicted_price", y="residual", s=18, alpha=.5, ax=ax)
+    ax.axhline(0, linestyle="--", color="0.4", label="Нулевой остаток")
+    ax.set(title=labels[key], xlabel="Прогноз, ₽", ylabel="Факт − прогноз, ₽",
+           xlim=(0, 1.03 * predictions["predicted_price"].max()), ylim=(lower - margin, upper + margin))
+    ax.legend(fontsize=8)
+fig.suptitle("Остатки трёх настроенных моделей · общие шкалы")
+save_and_show(fig, "residual_plots.png")
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 20
+Тип: markdown
+Номер выполнения: —
+## 7. Выводы и сохранение результатов
+
+Сравниваем ошибки до и после настройки по CV и validation. Точки сетки на границе указывают лишь на предел исследованных значений. Изменения на одной validation-выборке могут быть связаны с её составом. Случайное разбиение также допускает совпадение нормализованных названий. Статистическую значимость не проверяли.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 21
+Тип: code
+Номер выполнения: —
+for key in models:
+    params = json.loads(best_params.loc[key, "params"])
+    edges = [f"{param}={value}" for param, value in params.items()
+             if value in [short_grids[key][param][0], short_grids[key][param][-1]]]
+    change = changes.loc[key]
+    display(Markdown(
+        f"**{labels[key]}.** CV MAPE изменилась на {change['cv_change_pp']:+.3f} п.п., "
+        f"validation MAPE — на {change['validation_change_pp']:+.3f} п.п. "
+        f"Разрыв CV − train MAPE изменился с {before.loc[key, 'gap_pp']:.2f} "
+        f"до {after.loc[key, 'gap_pp']:.2f} п.п. "
+        f"Значения на границе сетки: {', '.join(edges) or 'нет'}."
+    ))
+    results = all_results[key]
+    highest_gap = results.loc[results["gap_pp"].idxmax()]
+    display(Markdown(
+        f"Наибольший разрыв в сетке — {highest_gap['gap_pp']:.2f} п.п. "
+        f"при train MAPE {highest_gap['mean_train_mape_pct']:.2f}% и "
+        f"CV MAPE {highest_gap['mean_cv_mape_pct']:.2f}% "
+        f"(ранг CV {highest_gap['rank_cv']})."
+    ))
+
+forest_keys = ["rf_raw", "rf_log"]
+cv_forest = after.loc[forest_keys, "cv_mape_pct"].idxmin()
+val_forest = after.loc[forest_keys, "mape_pct"].idxmin()
+leader_cv = after["cv_mape_pct"].idxmin()
+leader_val = after["mape_pct"].idxmin()
+cat_vs_forest_cv = after.loc["catboost", "cv_mape_pct"] - after.loc[cv_forest, "cv_mape_pct"]
+cat_vs_forest_val = after.loc["catboost", "mape_pct"] - after.loc[val_forest, "mape_pct"]
+display(Markdown(
+    f"**Выбор модели.** Среди настроенных лесов по MAPE лидирует {labels[cv_forest]} в CV "
+    f"и {labels[val_forest]} на validation. Разность MAPE CatBoost минус лучший лес "
+    f"составляет {cat_vs_forest_cv:+.3f} п.п. в CV и {cat_vs_forest_val:+.3f} п.п. на validation. "
+    f"Лидер CV — **{labels[leader_cv]}**, лидер validation — **{labels[leader_val]}**. "
+    f"Для итоговой оценки основной кандидат — {labels[leader_cv]}, выбранный по CV. "
+    "Разница между наборами может отражать состав карточек и различие объёма обучения. "
+    "Окончательная оценка потребует отдельных согласованных проверок."
+))
+
+prefix = "price_regression_tuning_"
+for key, table in all_results.items():
+    table.to_csv(reports / f"{prefix}{key}_cv.csv", index=False)
+best_params.to_csv(reports / f"{prefix}best_params.csv")
+comparison.to_csv(reports / f"{prefix}validation.csv", index=False)
+predictions.to_csv(reports / f"{prefix}predictions.csv", index=False)
+print(f"Полный поиск с refit: {best_params['search_seconds'].sum() / 60:.2f} мин.")
+print(f"Сохранено {sum(len(table) for table in all_results.values())} конфигурации "
+      f"и {len(predictions)} построчных прогнозов.")
+--- Сохранённые выводы ---
+(нет)

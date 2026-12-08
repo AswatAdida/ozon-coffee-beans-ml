@@ -1,0 +1,686 @@
+Источник: notebooks/03_13_robustness_analysis.ipynb
+
+========================================================================
+Ячейка 1
+Тип: markdown
+Номер выполнения: —
+# 3.13. Устойчивость результатов на групповом разбиении B
+
+A и B используют один исходный датасет. В B проверяем перенос на карточки с названиями,
+которых модель не видела при обучении. Это дополнительная проверка в пределах исходного каталога.
+Конфигурации зафиксированы в 03.08 и 03.12. Для A используем сохранённые результаты, для B
+обучаем четыре модели заново на B train + validation. Сравнение знакомых и незнакомых
+названий на A test описательное. На показатели могут влиять различия в составе карточек.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 2
+Тип: markdown
+Номер выполнения: —
+## 1. Данные и проверка разбиений
+
+Нормализация названий соответствует проверке пересечений в 03.01: casefold, удаление краевых пробелов и свёртка пробельных последовательностей через `r"\s+"`. Файл назначений B используется как есть.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 3
+Тип: code
+Номер выполнения: —
+from itertools import combinations
+import json
+from pathlib import Path
+import sys
+
+root = Path.cwd()
+if root.name == "notebooks":
+    root = root.parent
+assert Path(sys.prefix).resolve() == (root / ".venv").resolve(), "Выберите ядро проекта из .venv"
+sys.path.insert(0, str(root))
+
+from IPython.display import Markdown, display
+from catboost import CatBoostClassifier
+from joblib import cpu_count
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from sklearn.dummy import DummyClassifier, DummyRegressor
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.metrics import (
+    accuracy_score, classification_report, confusion_matrix, f1_score, mean_absolute_error,
+    mean_absolute_percentage_error, precision_score, r2_score, recall_score, roc_auc_score,
+    root_mean_squared_error,
+)
+from sklearn.pipeline import Pipeline
+
+from src.preprocessing import (
+    categorical_features, make_tree_preprocessor, popularity_features, prepare_catboost, price_features,
+)
+
+sns.set_theme(style="whitegrid")
+reports = root / "reports"
+classes = [0, 1, 2, 3]
+target = "popularity_class"
+probability_columns = [f"proba_{label}" for label in classes]
+assert len(price_features) == len(set(price_features)) == 14
+assert popularity_features == [*price_features, "price"]
+assert len(set(popularity_features)) == 15
+assert set(popularity_features).isdisjoint({target, "popularity_level", "reviews_count",
+                                            "reviews_was_missing", "rating", "rating_count"})
+columns = ["sku", "name", "reviews_count", *popularity_features, target]
+data = pd.read_csv(root / "data/processed/coffee_beans_eda.csv", usecols=columns,
+                   dtype={"sku": "string"}).set_index("sku")
+assert data.index.is_unique and data.index.notna().all()
+names = data["name"].str.strip().str.casefold().str.replace(r"\s+", " ", regex=True)
+assert names.notna().all() and names.ne("").all()
+
+fit_skus, test_skus, overlap_rows = {}, {}, []
+sizes = {"train": 3537, "validation": 758, "test": 758}
+for experiment, filename in {"A": "random_split.csv", "B": "grouped_split.csv"}.items():
+    assignments = pd.read_csv(root / "data/splits" / filename, dtype={"sku": "string"})
+    assert assignments["sku"].is_unique and set(assignments["sku"]) == set(data.index)
+    assert assignments["split"].value_counts().to_dict() == sizes
+    parts = {part: pd.Index(assignments.loc[assignments["split"].eq(part), "sku"]) for part in sizes}
+    for left, right in combinations(parts, 2):
+        assert parts[left].intersection(parts[right]).empty
+        common = set(names.loc[parts[left]]) & set(names.loc[parts[right]])
+        overlap_rows.append({"experiment": experiment, "left": left, "right": right,
+                             "common_normalized_names": len(common)})
+        if experiment == "B":
+            assert not common, (left, right, len(common))
+    fit_skus[experiment] = parts["train"].append(parts["validation"])
+    test_skus[experiment] = parts["test"]
+    assert len(fit_skus[experiment]) == 4295 and len(test_skus[experiment]) == 758
+    for part in parts.values():
+        price = data.loc[part, "price"]
+        labels = data.loc[part, target]
+        assert np.isfinite(price).all() and price.gt(0).all()
+        assert labels.notna().all() and sorted(labels.unique()) == classes
+display(pd.DataFrame(overlap_rows))
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 4
+Тип: markdown
+Номер выполнения: —
+## 2. Сохранённые результаты A и параметры для B
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 5
+Тип: code
+Номер выполнения: —
+reg_labels = {"dummy_median": "DummyRegressor · median", "rf_log_tuned": "Random Forest · log1p"}
+cls_labels = {"dummy": "DummyClassifier · most_frequent", "catboost_tuned": "CatBoost · настройка"}
+reg_titles = {"test_mape_pct": "MAPE, %", "test_mae_rub": "MAE, ₽",
+              "test_rmse_rub": "RMSE, ₽", "test_r2": "R²"}
+cls_titles = {"test_f1_macro": "F1-macro", "test_accuracy": "Accuracy",
+              "test_precision_macro": "Precision-macro", "test_recall_macro": "Recall-macro",
+              "test_roc_auc_ovr_macro": "ROC-AUC macro OvR"}
+
+def load_a_metrics(stem, configurations, metric_columns, final_flag):
+    frame = pd.read_csv(reports / f"{stem}_final_metrics.csv").set_index("configuration_id")
+    assert frame.index.is_unique
+    selected = frame.loc[list(configurations)]
+    assert selected.index[selected[final_flag].eq(True)].tolist() == [list(configurations)[-1]]
+    assert np.isfinite(selected[list(metric_columns)].to_numpy()).all()
+    return selected
+
+def load_a_predictions(stem, configurations, actual_column, actual_feature, value_columns):
+    frame = pd.read_csv(reports / f"{stem}_final_predictions.csv", dtype={"sku": "string"})
+    result = frame.loc[frame["configuration_id"].isin(configurations),
+                       ["sku", "configuration_id", actual_column, *value_columns]].copy()
+    assert len(result) == len(test_skus["A"]) * len(configurations)
+    for key in configurations:
+        actual = result.loc[result["configuration_id"].eq(key)].set_index("sku")[actual_column]
+        assert actual.index.is_unique and set(actual.index) == set(test_skus["A"])
+        np.testing.assert_array_equal(actual.loc[test_skus["A"]], data.loc[test_skus["A"], actual_feature])
+    return result.assign(experiment="A")
+
+a_reg_metrics = load_a_metrics("price_regression", reg_labels, reg_titles, "is_primary")
+a_cls_metrics = load_a_metrics("popularity_classification", cls_labels, cls_titles, "is_final_model")
+a_reg = load_a_predictions("price_regression", reg_labels, "actual_price_rub", "price",
+                           ["predicted_price_rub"])
+a_cls = load_a_predictions("popularity_classification", cls_labels, "actual_class", target,
+                           ["predicted_class", *probability_columns])
+
+# 03.08 · деревообразная предобработка, log1p на обучении и expm1 после predict.
+rf_tuned = dict(n_estimators=200, max_depth=None, min_samples_split=2, min_samples_leaf=1)
+rf_fixed = dict(max_features=1.0, random_state=42, n_jobs=1)
+saved_reg = pd.read_csv(reports / "price_regression_tuning_best_params.csv").set_index("variant")
+assert rf_tuned == json.loads(saved_reg.loc["rf_log", "params"])
+reg_models = {
+    "dummy_median": DummyRegressor(strategy="median"),
+    "rf_log_tuned": Pipeline([
+        ("preprocessing", make_tree_preprocessor("price")),
+        ("model", RandomForestRegressor(**rf_tuned, **rf_fixed)),
+    ]),
+}
+
+# 03.12 · категории через prepare_catboost, числовые признаки без масштабирования.
+cat_params = dict(depth=4, iterations=1000, learning_rate=0.1, l2_leaf_reg=3,
+                  random_seed=42, verbose=False, allow_writing_files=False)
+saved_cat = json.loads(a_cls_metrics.loc["catboost_tuned", "hyperparameters"])
+assert saved_cat == dict(**cat_params, thread_count="min(4, joblib.cpu_count())")
+cls_models = {
+    "dummy": DummyClassifier(strategy="most_frequent"),
+    "catboost_tuned": CatBoostClassifier(**cat_params, thread_count=min(4, cpu_count())),
+}
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 6
+Тип: markdown
+Номер выполнения: —
+### Проверка сохранённых метрик по предсказаниям
+
+Эта ячейка работает с CSV и не обучает модели. Сверяем метрики A для всех сохранённых конфигураций, а также метрики и изменения в сохранённой сводке A/B, если она доступна.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 7
+Тип: code
+Номер выполнения: —
+macro = dict(labels=classes, average="macro", zero_division=0)
+
+def regression_scores(frame):
+    actual, predicted = frame["actual_price_rub"], frame["predicted_price_rub"]
+    return {
+        "test_mape_pct": 100 * mean_absolute_percentage_error(actual, predicted),
+        "test_mae_rub": mean_absolute_error(actual, predicted),
+        "test_rmse_rub": root_mean_squared_error(actual, predicted),
+        "test_r2": r2_score(actual, predicted, force_finite=False) if actual.nunique() >= 2 else np.nan,
+    }
+
+def classification_scores(frame):
+    actual, predicted = frame["actual_class"], frame["predicted_class"]
+    probability = frame[probability_columns].to_numpy()
+    assert np.isfinite(probability).all() and ((0 <= probability) & (probability <= 1)).all()
+    np.testing.assert_allclose(probability.sum(axis=1), 1.0, rtol=1e-6, atol=1e-8)
+    auc = roc_auc_score(actual, probability, labels=classes, multi_class="ovr", average="macro")         if sorted(actual.unique()) == classes else np.nan
+    return {
+        "test_f1_macro": f1_score(actual, predicted, **macro),
+        "test_accuracy": accuracy_score(actual, predicted),
+        "test_precision_macro": precision_score(actual, predicted, **macro),
+        "test_recall_macro": recall_score(actual, predicted, **macro),
+        "test_roc_auc_ovr_macro": auc,
+    }
+
+def check_saved_predictions(task, frame, experiment):
+    actual_column, feature = (
+        ("actual_price_rub", "price") if task == "regression" else ("actual_class", target)
+    )
+    for key, block in frame.groupby("configuration_id"):
+        actual = block.set_index("sku")[actual_column]
+        expected_skus = test_skus[experiment]
+        assert actual.index.is_unique and set(actual.index) == set(expected_skus), (task, experiment, key)
+        np.testing.assert_array_equal(actual.loc[expected_skus], data.loc[expected_skus, feature])
+
+def audit_saved_metrics():
+    rows = []
+    for task, stem, score in [
+        ("regression", "price_regression", regression_scores),
+        ("classification", "popularity_classification", classification_scores),
+    ]:
+        a_metrics = pd.read_csv(reports / f"{stem}_final_metrics.csv").set_index("configuration_id")
+        a_predictions = pd.read_csv(reports / f"{stem}_final_predictions.csv", dtype={"sku": "string"})
+        assert a_metrics.index.is_unique and set(a_metrics.index) == set(a_predictions["configuration_id"])
+        check_saved_predictions(task, a_predictions, "A")
+        for key, block in a_predictions.groupby("configuration_id"):
+            for metric, recalculated in score(block).items():
+                rows.append((task, "final_A", key, metric, "A", a_metrics.loc[key, metric], recalculated))
+
+        comparison_path = reports / f"robustness_{task}_metrics.csv"
+        predictions_path = reports / f"robustness_{task}_predictions.csv"
+        if comparison_path.exists() and predictions_path.exists():
+            comparison = pd.read_csv(comparison_path).set_index(["configuration_id", "metric"])
+            predictions = pd.read_csv(predictions_path, dtype={"sku": "string"})
+            assert comparison.index.is_unique and set(predictions["experiment"]) == {"A", "B"}
+            recomputed = {}
+            for experiment, frame in predictions.groupby("experiment"):
+                assert set(frame["configuration_id"]) == set(comparison.index.get_level_values(0))
+                check_saved_predictions(task, frame, experiment)
+                recomputed[experiment] = {
+                    (key, metric): value
+                    for key, block in frame.groupby("configuration_id") for metric, value in score(block).items()
+                }
+                assert set(recomputed[experiment]) == set(comparison.index)
+            for (key, metric), row in comparison.iterrows():
+                a_value = recomputed["A"][key, metric]
+                b_value = recomputed["B"][key, metric]
+                delta = b_value - a_value
+                relative = 100 * delta / abs(a_value) if a_value else np.nan
+                for field, value in [("A", a_value), ("B", b_value), ("delta_B_minus_A", delta),
+                                     ("relative_change_pct", relative)]:
+                    rows.append((task, "robustness", key, metric, field, row[field], value))
+    result = pd.DataFrame(rows, columns=["task", "source", "configuration_id", "metric",
+                                         "field", "saved", "recalculated"])
+    result["absolute_difference"] = (result["saved"] - result["recalculated"]).abs()
+    np.testing.assert_allclose(result["saved"], result["recalculated"], rtol=1e-10, atol=1e-10,
+                               equal_nan=True)
+    return result
+
+audit_results = audit_saved_metrics()
+display(audit_results.groupby(["source", "task", "field"])["absolute_difference"].agg(["size", "max"]))
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 8
+Тип: markdown
+Номер выполнения: —
+## 3. Обучение и оценка на B
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 9
+Тип: code
+Номер выполнения: —
+b_fit, b_test = data.loc[fit_skus["B"]], data.loc[test_skus["B"]]
+reg_blocks = []
+for key, estimator in reg_models.items():
+    log_target = key == "rf_log_tuned"
+    y_fit = b_fit["price"]
+    estimator.fit(b_fit[price_features], np.log1p(y_fit) if log_target else y_fit)
+    predicted = estimator.predict(b_test[price_features])
+    if log_target:
+        predicted = np.expm1(predicted).clip(min=0)
+    assert predicted.shape == (len(b_test),) and np.isfinite(predicted).all()
+    reg_blocks.append(pd.DataFrame({
+        "sku": b_test.index, "experiment": "B", "configuration_id": key,
+        "actual_price_rub": b_test["price"].to_numpy(), "predicted_price_rub": predicted,
+    }))
+b_reg = pd.concat(reg_blocks, ignore_index=True)
+
+cls_blocks = []
+for key, estimator in cls_models.items():
+    X_fit, X_test = b_fit[popularity_features], b_test[popularity_features]
+    y_fit = b_fit[target].astype(int)
+    if key == "catboost_tuned":
+        X_fit = prepare_catboost(X_fit, "popularity")
+        X_test = prepare_catboost(X_test, "popularity")
+        estimator.fit(X_fit, y_fit, cat_features=categorical_features)
+    else:
+        estimator.fit(X_fit, y_fit)
+    predicted = np.asarray(estimator.predict(X_test)).ravel()
+    model_classes = np.asarray(estimator.classes_).tolist()
+    assert sorted(model_classes) == classes
+    assert predicted.shape == (len(b_test),) and np.isin(predicted, classes).all()
+    probabilities = np.asarray(estimator.predict_proba(X_test))
+    assert probabilities.shape == (len(b_test), len(classes))
+    block = pd.DataFrame({
+        "sku": b_test.index, "experiment": "B", "configuration_id": key,
+        "actual_class": b_test[target].astype(int).to_numpy(), "predicted_class": predicted.astype(int),
+    })
+    block[probability_columns] = probabilities[:, [model_classes.index(label) for label in classes]]
+    cls_blocks.append(block)
+b_cls = pd.concat(cls_blocks, ignore_index=True)
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 10
+Тип: markdown
+Номер выполнения: —
+## 4. Сравнение A и B
+
+Абсолютное изменение — знаковая разность B − A в единицах метрики. Относительное
+изменение считаем как 100 × (B − A) / |A|. Для отрицательного R² в знаменателе
+используется модуль исходного значения, чтобы знак изменения сохранялся.
+При A = 0 относительное изменение остаётся пустым.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 11
+Тип: code
+Номер выполнения: —
+def comparison(a_metrics, b_predictions, configurations, score):
+    rows = []
+    for key, label in configurations.items():
+        b_scores = score(b_predictions.loc[b_predictions["configuration_id"].eq(key)])
+        for metric, b_value in b_scores.items():
+            a_value = a_metrics.loc[key, metric]
+            change = b_value - a_value
+            rows.append({"configuration_id": key, "configuration_name": label, "metric": metric,
+                         "A": a_value, "B": b_value, "delta_B_minus_A": change,
+                         "relative_change_pct": 100 * change / abs(a_value) if a_value else np.nan})
+    return pd.DataFrame(rows)
+
+reg_comparison = comparison(a_reg_metrics, b_reg, reg_labels, regression_scores)
+cls_comparison = comparison(a_cls_metrics, b_cls, cls_labels, classification_scores)
+display(reg_comparison.round(5))
+display(cls_comparison.round(5))
+
+reg_predictions = pd.concat([a_reg, b_reg], ignore_index=True)
+reg_predictions["residual_rub"] = reg_predictions["actual_price_rub"] - reg_predictions["predicted_price_rub"]
+reg_predictions["absolute_error_rub"] = reg_predictions["residual_rub"].abs()
+reg_predictions["absolute_percentage_error_pct"] = (
+    100 * reg_predictions["absolute_error_rub"] / reg_predictions["actual_price_rub"]
+)
+cls_predictions = pd.concat([a_cls, b_cls], ignore_index=True)
+cls_predictions["class_distance"] = (cls_predictions["actual_class"] - cls_predictions["predicted_class"]).abs()
+for frame in (reg_predictions, cls_predictions):
+    assert len(frame) == 2 * 2 * 758
+    assert not frame.duplicated(["experiment", "configuration_id", "sku"]).any()
+
+matrices, f1_by_class, distances = {}, {}, {}
+for (experiment, key), predictions in cls_predictions.groupby(["experiment", "configuration_id"]):
+    actual, predicted = predictions["actual_class"], predictions["predicted_class"]
+    matrix = confusion_matrix(actual, predicted, labels=classes)
+    matrices[experiment, key] = pd.DataFrame(
+        matrix, index=pd.Index(classes, name="Фактический класс"),
+        columns=pd.Index(classes, name="Предсказанный класс"),
+    )
+    report = classification_report(actual, predicted, labels=classes, output_dict=True, zero_division=0)
+    by_class = pd.DataFrame([report[str(c)] for c in classes], index=pd.Index(classes, name="Класс"))
+    f1_by_class[experiment, key] = by_class["f1-score"]
+    distances[experiment, key] = predictions["class_distance"].value_counts().reindex(classes, fill_value=0)
+    display(Markdown(f"**{experiment} · {cls_labels[key]}**"))
+    display(matrices[experiment, key], by_class.round(5),
+            distances[experiment, key].rename("Карточек").rename_axis("Расстояние").to_frame())
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 12
+Тип: markdown
+Номер выполнения: —
+## 5. Целевые переменные, бренды и знакомые названия
+
+Неизвестный бренд — непустой бренд в test, которого нет в соответствующем train + validation.
+Пропуски бренда учитываем отдельной строкой. Знакомое название встречалось хотя бы у одной
+карточки соответствующей обучающей выборки. Для подгрупп классификации используем фиксированные
+классы 0–3. ROC-AUC остаётся пустым, если в подгруппе представлены не все классы.
+
+Число отзывов используется только для описания подгрупп после предсказаний. Примеры групп с несколькими классами упорядочены по числу классов, затем по числу карточек.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 13
+Тип: code
+Номер выполнения: —
+target_blocks, coverage_rows, cohort_rows = [], [], []
+familiarity = {}
+for experiment in ("A", "B"):
+    fit, test = data.loc[fit_skus[experiment]], data.loc[test_skus[experiment]]
+    target_blocks.append(test[["price", target]].assign(experiment=experiment))
+    known_titles = names.loc[test.index].isin(names.loc[fit.index])
+    familiarity[experiment] = known_titles
+    if experiment == "B":
+        assert not known_titles.any()
+    present_brand = test["brand"].notna()
+    unseen_brand = present_brand & ~test["brand"].isin(fit["brand"].dropna())
+    counters = [
+        ("cards_with_known_name", known_titles.sum(), len(test)),
+        ("cards_with_unseen_brand", unseen_brand.sum(), len(test)),
+        ("cards_with_unseen_brand_among_present", unseen_brand.sum(), present_brand.sum()),
+        ("distinct_unseen_brands", test.loc[unseen_brand, "brand"].nunique(), test["brand"].nunique()),
+        ("cards_missing_brand", (~present_brand).sum(), len(test)),
+    ]
+    for statistic, count, denominator in counters:
+        coverage_rows.append({"experiment": experiment, "section": "coverage", "metric": statistic,
+                              "n_cards": len(test), "value": count, "denominator": denominator,
+                              "share": count / denominator if denominator else np.nan})
+
+test_targets = pd.concat(target_blocks)
+display(test_targets.groupby("experiment")["price"].describe().round(2))
+display(pd.crosstab(test_targets["experiment"], test_targets[target], normalize="index").reindex(columns=classes))
+display(pd.DataFrame(coverage_rows))
+
+for task, stored, configurations, scoring in [
+    ("regression", a_reg, reg_labels, regression_scores),
+    ("classification", a_cls, cls_labels, classification_scores),
+]:
+    for key in configurations:
+        predictions = stored.loc[stored["configuration_id"].eq(key)].copy()
+        known = predictions["sku"].map(familiarity["A"])
+        assert known.notna().all()
+        for cohort, is_familiar in [("familiar", True), ("unfamiliar", False)]:
+            subset = predictions.loc[known.eq(is_familiar)]
+            if subset.empty:
+                values = dict.fromkeys(reg_titles if task == "regression" else cls_titles, np.nan)
+            else:
+                values = scoring(subset)
+            for metric, value in values.items():
+                cohort_rows.append({"experiment": "A", "section": "name_cohort_metrics", "task": task,
+                                    "configuration_id": key, "name_cohort": cohort, "metric": metric,
+                                    "n_cards": len(subset), "value": value})
+
+cohort_metrics = pd.DataFrame(cohort_rows)
+display(cohort_metrics.round(5))
+
+cohort_class_rows, cohort_stats_rows, cohort_matrix_rows = [], [], []
+cat_a = a_cls.loc[a_cls["configuration_id"].eq("catboost_tuned")].set_index("sku")
+for cohort, is_familiar in [("familiar", True), ("unfamiliar", False)]:
+    skus = familiarity["A"].loc[lambda known: known.eq(is_familiar)].index
+    subset = cat_a.loc[skus]
+    actual, predicted = subset["actual_class"], subset["predicted_class"]
+    counts = actual.value_counts().reindex(classes, fill_value=0)
+    report = classification_report(actual, predicted, labels=classes, output_dict=True, zero_division=0)
+    common = {"experiment": "A", "name_cohort": cohort, "task": "classification",
+              "configuration_id": "catboost_tuned", "n_cards": len(skus)}
+    metadata = data.loc[skus, ["price", "reviews_count"]]
+    stats = {
+        "accuracy": accuracy_score(actual, predicted) if len(subset) else np.nan,
+        "reviews_count_median": metadata["reviews_count"].median(),
+        "reviews_count_mean": metadata["reviews_count"].mean(),
+        "price_median_rub": metadata["price"].median(),
+    }
+    cohort_stats_rows.extend({**common, "section": "name_cohort_summary", "metric": metric, "value": value}
+                             for metric, value in stats.items())
+    matrix = confusion_matrix(actual, predicted, labels=classes)
+    by_class_rows = []
+    for label in classes:
+        class_stats = report[str(label)]
+        class_metrics = {
+            "actual_class_count": counts[label],
+            "actual_class_share": counts[label] / len(subset) if len(subset) else np.nan,
+            "precision": class_stats["precision"], "recall": class_stats["recall"], "f1": class_stats["f1-score"],
+        }
+        by_class_rows.append({"Фактический класс": label, **class_metrics})
+        cohort_class_rows.extend({**common, "section": "name_cohort_per_class", "actual_class": label,
+                                  "metric": metric, "value": value} for metric, value in class_metrics.items())
+        cohort_matrix_rows.extend({**common, "section": "name_cohort_confusion", "actual_class": label,
+                                   "predicted_class": predicted_class, "metric": "count",
+                                   "value": matrix[label, predicted_class]} for predicted_class in classes)
+    assert matrix.sum() == len(skus)
+    display(Markdown(f"**CatBoost · A test · {cohort} (n={len(skus)})**"))
+    display(pd.Series(stats).to_frame("Значение"))
+    display(pd.DataFrame(by_class_rows).set_index("Фактический класс"))
+    display(pd.DataFrame(matrix, index=pd.Index(classes, name="Фактический класс"),
+                         columns=pd.Index(classes, name="Предсказанный класс")))
+
+catalog = data.assign(normalized_name=names)
+group_counts = (
+    catalog.groupby(["normalized_name", target]).size().unstack(fill_value=0)
+    .reindex(columns=classes, fill_value=0)
+)
+group_counts["n_cards"] = group_counts[classes].sum(axis=1)
+group_counts["n_classes"] = group_counts[classes].gt(0).sum(axis=1)
+mixed = group_counts.loc[group_counts["n_classes"].gt(1)].copy()
+catalog_stats = {
+    "normalized_name_groups": len(group_counts),
+    "groups_with_multiple_cards": int(group_counts["n_cards"].gt(1).sum()),
+    "groups_with_multiple_classes": len(mixed),
+    "cards_in_mixed_groups": int(mixed["n_cards"].sum()),
+    **{f"groups_with_{n}_classes": int(mixed["n_classes"].eq(n).sum()) for n in (2, 3, 4)},
+}
+examples = (
+    mixed.reset_index().sort_values(["n_classes", "n_cards", "normalized_name"],
+                                    ascending=[False, False, True]).head(5)
+)
+catalog_rows = [{"section": "catalog_name_groups", "metric": metric, "value": value}
+                for metric, value in catalog_stats.items()]
+for example in examples.to_dict("records"):
+    catalog_rows.extend({"section": "catalog_name_group_examples", "normalized_name": example["normalized_name"],
+                         "n_cards": example["n_cards"], "n_classes": example["n_classes"],
+                         "actual_class": label, "metric": "actual_class_count", "value": example[label]}
+                        for label in classes)
+display(pd.Series(catalog_stats).to_frame("Количество"), examples)
+
+overlap_analysis = pd.DataFrame([
+    *coverage_rows, *cohort_rows, *cohort_stats_rows, *cohort_class_rows, *cohort_matrix_rows, *catalog_rows,
+])
+for column in ["n_cards", "denominator", "n_classes", "actual_class", "predicted_class"]:
+    overlap_analysis[column] = overlap_analysis[column].astype("Int64")
+
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 14
+Тип: markdown
+Номер выполнения: —
+## 6. Графики
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 15
+Тип: code
+Номер выполнения: —
+figures = reports / "figures" / "robustness"
+figures.mkdir(parents=True, exist_ok=True)
+colors = {"A": "#5476a3", "B": "#cf7846"}
+
+def save_figure(fig, filename):
+    fig.tight_layout()
+    fig.savefig(figures / f"{filename}.png", dpi=200, bbox_inches="tight")
+    plt.show()
+    plt.close(fig)
+
+def comparison_figure(results, titles, filename):
+    fig, axes = plt.subplots(2, 3 if len(titles) == 5 else 2, figsize=(13, 7))
+    for ax, (metric, title) in zip(axes.flat, titles.items()):
+        selected = results.loc[results["metric"].eq(metric)].set_index("configuration_id")
+        if titles == cls_titles:
+            selected = selected.rename(index={"dummy": "Dummy", "catboost_tuned": "CatBoost"})
+        else:
+            selected = selected.set_index("configuration_name")
+        selected[["A", "B"]].plot.bar(ax=ax, color=list(colors.values()), rot=0, legend=False)
+        ax.set(title=title, ylabel="Значение на test", xlabel="")
+        ax.axhline(0, linewidth=0.8, color="gray")
+    for ax in list(axes.flat)[len(titles):]:
+        ax.set_visible(False)
+    axes.flat[0].legend(title="Разбиение")
+    save_figure(fig, filename)
+
+comparison_figure(reg_comparison, reg_titles, "01_regression_metrics_ab")
+comparison_figure(cls_comparison, cls_titles, "02_classification_metrics_ab")
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+max_count = max(matrices[e, "catboost_tuned"].to_numpy().max() for e in ("A", "B"))
+for ax, experiment in zip(axes, ("A", "B")):
+    sns.heatmap(matrices[experiment, "catboost_tuned"], annot=True, fmt="d", vmin=0,
+                vmax=max_count, cmap="Blues", cbar=False, square=True, ax=ax)
+    ax.set(title=f"CatBoost · {experiment} test", xlabel="Предсказанный класс", ylabel="Фактический класс")
+save_figure(fig, "03_catboost_confusion_ab")
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 4), sharey=True)
+for ax, (key, label) in zip(axes, cls_labels.items()):
+    pd.DataFrame({e: f1_by_class[e, key] for e in ("A", "B")}).plot.bar(
+        ax=ax, rot=0, color=list(colors.values()),
+    )
+    ax.set(title=label, xlabel="Класс", ylim=(0, 1))
+axes[0].set_ylabel("F1 по классу")
+save_figure(fig, "04_f1_by_class_ab")
+
+fig, axes = plt.subplots(1, 2, figsize=(12, 4))
+sns.ecdfplot(data=test_targets.reset_index(drop=True), x="price", hue="experiment",
+             hue_order=["A", "B"], palette=colors, ax=axes[0])
+axes[0].set(xscale="log", xlabel="Цена, ₽ (логарифмическая шкала)", ylabel="Накопленная доля карточек")
+class_shares = pd.crosstab(test_targets[target], test_targets["experiment"], normalize="columns")
+class_shares.reindex(classes).plot.bar(ax=axes[1], color=list(colors.values()), rot=0)
+axes[1].set(xlabel="Класс популярности", ylabel="Доля карточек")
+save_figure(fig, "05_test_target_distributions")
+
+fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+cohort_labels = {"familiar": "Знакомое", "unfamiliar": "Незнакомое"}
+for ax, key, metric, title in [
+    (axes[0], "rf_log_tuned", "test_mape_pct", "Random Forest · MAPE, %"),
+    (axes[1], "catboost_tuned", "test_f1_macro", "CatBoost · F1-macro"),
+]:
+    selected = cohort_metrics.loc[
+        cohort_metrics["configuration_id"].eq(key) & cohort_metrics["metric"].eq(metric)
+    ].set_index("name_cohort").reindex(cohort_labels)
+    tick_labels = [f"{cohort_labels[cohort]}\n(n={int(row.n_cards)})" for cohort, row in selected.iterrows()]
+    ax.bar(tick_labels, selected["value"], color=["#498c7c", "#8d7ba3"])
+    ax.set(xlabel="Нормализованное название на A test", ylabel=title)
+    if metric == "test_f1_macro":
+        ax.set_ylim(0, 1)
+save_figure(fig, "06_a_errors_by_name_familiarity")
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 16
+Тип: markdown
+Номер выполнения: —
+## 7. Сохранение и выводы
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 17
+Тип: code
+Номер выполнения: —
+outputs = {
+    "regression_metrics": reg_comparison,
+    "classification_metrics": cls_comparison,
+    "regression_predictions": reg_predictions,
+    "classification_predictions": cls_predictions,
+    "name_overlap_analysis": overlap_analysis,
+}
+for name, frame in outputs.items():
+    path = reports / f"robustness_{name}.csv"
+    frame.to_csv(path, index=False, encoding="utf-8", na_rep="")
+    print(f"{path.relative_to(root)} — {len(frame)} строк")
+
+rf = reg_comparison.loc[reg_comparison["configuration_id"].eq("rf_log_tuned")].set_index("metric")
+cat = cls_comparison.loc[cls_comparison["configuration_id"].eq("catboost_tuned")].set_index("metric")
+rf_main, cat_main = rf.loc["test_mape_pct"], cat.loc["test_f1_macro"]
+coverage = pd.DataFrame(coverage_rows).set_index(["experiment", "metric"])
+familiar = coverage.loc[("A", "cards_with_known_name")]
+a_brands = coverage.loc[("A", "cards_with_unseen_brand"), "value"]
+b_brands = coverage.loc[("B", "cards_with_unseen_brand"), "value"]
+conclusions = [
+    f"**Random Forest.** MAPE на A {rf_main['A']:.4f}%, на B {rf_main['B']:.4f}%. "
+    f"Изменение {rf_main['delta_B_minus_A']:+.4f} п.п.",
+    f"**CatBoost.** F1-macro на A {cat_main['A']:.6f}, на B {cat_main['B']:.6f}. "
+    f"Изменение {cat_main['delta_B_minus_A']:+.6f}.",
+    f"**Состав тестовых выборок.** На A знакомые названия у {int(familiar['value'])} карточек "
+    f"из {int(familiar['denominator'])} ({familiar['share']:.2%}). На B пересечений названий нет. "
+    f"Карточек с брендом вне соответствующей обучающей выборки на A {int(a_brands)}, на B {int(b_brands)}.",
+]
+for key, metric, title in [
+    ("rf_log_tuned", "test_mape_pct", "MAPE Random Forest"),
+    ("catboost_tuned", "test_f1_macro", "F1-macro CatBoost"),
+]:
+    scores = cohort_metrics.loc[
+        cohort_metrics["configuration_id"].eq(key) & cohort_metrics["metric"].eq(metric)
+    ].set_index("name_cohort")["value"]
+    if scores.notna().all():
+        conclusions.append(
+            f"На A test {title} для знакомых названий — {scores['familiar']:.5f}, "
+            f"для незнакомых — {scores['unfamiliar']:.5f}."
+        )
+conclusions.append(
+    f"В исходном каталоге {catalog_stats['groups_with_multiple_classes']} групп с несколькими "
+    f"классами популярности из {catalog_stats['groups_with_multiple_cards']} групп с повторяющимися названиями."
+)
+conclusions.append(
+    "Разбиение B проверяет устойчивость на том же каталоге. Сравнение подгрупп A описывает "
+    "наблюдаемые различия и не устанавливает причинное влияние совпадающих названий."
+)
+display(Markdown("\n\n".join(conclusions)))
+--- Сохранённые выводы ---
+(нет)

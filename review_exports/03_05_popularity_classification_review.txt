@@ -1,0 +1,2261 @@
+Источник: notebooks/03_05_popularity_classification.ipynb
+
+========================================================================
+Ячейка 1
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+# 3.6. Классификация популярности
+
+Сравним четыре классификатора на эксперименте A. Сначала проведём пятикратную кросс-валидацию внутри train, затем оценим на validation модели, обученные на всём train. Популярность здесь определяется накопленным числом отзывов на момент сбора данных. Будущие продажи в эксперименте не измеряются.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 2
+Тип: code
+Номер выполнения: 1
+--- Полное содержимое ячейки ---
+from pathlib import Path
+import sys
+import warnings
+
+from IPython.display import Markdown, display
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from catboost import CatBoostClassifier
+from sklearn.base import clone
+from sklearn.multiclass import OneVsRestClassifier
+from sklearn.neighbors import KNeighborsClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.linear_model import LogisticRegression
+from sklearn.metrics import (
+    accuracy_score, classification_report, confusion_matrix, f1_score,
+    precision_score, recall_score, roc_auc_score, roc_curve,
+)
+from sklearn.model_selection import StratifiedKFold
+from sklearn.pipeline import Pipeline
+from sklearn.tree import DecisionTreeClassifier, plot_tree
+
+root = Path.cwd()
+if root.name == "notebooks":
+    root = root.parent
+assert Path(sys.prefix).resolve() == (root / ".venv").resolve(), "Требуется проектное .venv"
+sys.path.insert(0, str(root))
+
+from src.preprocessing import (
+    categorical_features, make_linear_preprocessor, make_tree_preprocessor,
+    popularity_features, prepare_catboost, price_features,
+)
+
+sns.set_theme(style="whitegrid")
+reports = root / "reports"
+def show_figure(fig):
+    plt.show()
+    plt.close(fig)
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 3
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 1. Данные и признаки
+
+Коды классов 0, 1, 2 и 3 соответствуют диапазонам 0–99, 100–999, 1000–9999 и 10 000+ отзывов. Используем 14 характеристик из регрессии и цену упаковки, которая считается известной при прогнозе. Цель, число отзывов, рейтинг и производные поля исключены из признаков. Сохранённое разбиение A определяет состав train и validation по SKU.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 4
+Тип: code
+Номер выполнения: 2
+--- Полное содержимое ячейки ---
+data = pd.read_csv(root / "data/processed/coffee_beans_eda.csv").set_index("sku")
+split = pd.read_csv(root / "data/splits/random_split.csv")
+split = split.loc[split["split"].isin(["train", "validation"])]
+assert split["sku"].is_unique and data.index.is_unique
+
+train = data.loc[split.loc[split["split"].eq("train"), "sku"]]
+validation = data.loc[split.loc[split["split"].eq("validation"), "sku"]]
+assert (len(train), len(validation)) == (3537, 758)
+assert len(popularity_features) == 15 and popularity_features == [*price_features, "price"]
+assert set(popularity_features).isdisjoint({
+    "popularity_class", "popularity_level", "reviews_count", "reviews_was_missing",
+    "rating", "rating_count", "price_per_kg", "is_outlier_price", "data_quality_flags",
+})
+
+X_train, X_val = train[popularity_features], validation[popularity_features]
+y_train, y_val = train["popularity_class"], validation["popularity_class"]
+classes = [0, 1, 2, 3]
+assert all(y.notna().all() and set(y) == set(classes) for y in (y_train, y_val))
+counts = pd.DataFrame({
+    "train": y_train.value_counts().reindex(classes),
+    "validation": y_val.value_counts().reindex(classes),
+}).rename_axis("Класс")
+display(counts)
+class_shares = counts.div(counts.sum()).mul(100)
+ax = class_shares.plot.bar(figsize=(8, 4), rot=0)
+ax.set(title="Распределение классов · эксперимент A",
+       xlabel="Класс популярности", ylabel="Доля карточек, %")
+ax.legend(title="Часть выборки")
+ax.figure.tight_layout()
+show_figure(ax.figure)
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>train</th>
+      <th>validation</th>
+    </tr>
+    <tr>
+      <th>Класс</th>
+      <th></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>820</td>
+      <td>175</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>963</td>
+      <td>206</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>1179</td>
+      <td>253</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>575</td>
+      <td>124</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+       train  validation
+Класс
+0        820         175
+1        963         206
+2       1179         253
+3        575         124
+
+[Вывод 2: display_data]
+[Графический вывод присутствует: image/png. Исходная визуализация.]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 5
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 2. Модели и метрики
+
+**Логистическая регрессия.** Для двух классов вероятность положительного класса равна $\sigma(z)=1/(1+e^{-z})$, где $z=b+x^\top w$. В multinomial вычисляем вероятности совместно через softmax, $p_k=e^{z_k}/\sum_j e^{z_j}$. Функция потерь log loss равна $-\frac{1}{n}\sum_i\log p_{i,y_i}$. One-vs-Rest (OvR) обучает отдельную бинарную модель для каждого класса против всех остальных. L1 добавляет штраф, пропорциональный $\sum_{k,j}|w_{kj}|$, и может обнулять коэффициенты. L2 использует $\sum_{k,j}w_{kj}^2$ и сжимает их. В эксперименте меняем силу L2.
+
+**KNN.** Класс выбирается голосованием ближайших объектов. Евклидово расстояние — $\sqrt{\sum_j(x_j-x'_j)^2}$, манхэттенское — $\sum_j|x_j-x'_j|$.
+
+**Дерево и ансамбли.** Для долей классов $p_k$ критерий Gini равен $1-\sum_k p_k^2$, Entropy — $-\sum_k p_k\log_2 p_k$ при $0\log 0=0$. Дерево выбирает ветвление с наибольшим уменьшением взвешенной нечистоты. Random Forest усредняет вероятности деревьев, $\hat p_k(x)=T^{-1}\sum_{j=1}^T\hat p_{jk}(x)$. CatBoost добавляет деревья последовательно и обрабатывает категории нативно.
+
+Log loss задаёт, чему учится логистическая регрессия. Gini и Entropy определяют ветвления. Метрики качества оценивают предсказания на отложенных данных. Для класса $k$ считаем $P_k=TP_k/(TP_k+FP_k)$ и $R_k=TP_k/(TP_k+FN_k)$. Accuracy — доля верных ответов, $\mathrm{Accuracy}=n^{-1}\sum_i\mathbf{1}(\hat y_i=y_i)$. Macro-оценки равны $P_{\mathrm{macro}}=K^{-1}\sum_k P_k$ и $R_{\mathrm{macro}}=K^{-1}\sum_k R_k$. Основная метрика $F1_{\mathrm{macro}}=\frac1K\sum_k 2P_kR_k/(P_k+R_k)$ даёт одинаковый вес каждому классу. При нулевом знаменателе используем ноль. Accuracy взвешивает классы по их представленности и может скрыть слабое качество на редком классе.
+
+ROC-AUC OvR macro — $\frac1K\sum_k\mathrm{AUC}(y=k,\hat p_k)$, среднее площадей под ROC для каждого класса против всех остальных. Эта метрика оценивает ранжирование по вероятностям.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 6
+Тип: code
+Номер выполнения: 3
+--- Полное содержимое ячейки ---
+models = {
+    "LogisticRegression": Pipeline([
+        ("preprocessing", make_linear_preprocessor("popularity")),
+        ("model", LogisticRegression(max_iter=1000, random_state=42)),
+    ]),
+    "DecisionTreeClassifier": Pipeline([
+        ("preprocessing", make_tree_preprocessor("popularity")),
+        ("model", DecisionTreeClassifier(random_state=42)),
+    ]),
+    "RandomForestClassifier": Pipeline([
+        ("preprocessing", make_tree_preprocessor("popularity")),
+        ("model", RandomForestClassifier(n_estimators=100, random_state=42)),
+    ]),
+    "CatBoostClassifier": CatBoostClassifier(
+        random_seed=42, verbose=False, thread_count=4, allow_writing_files=False,
+    ),
+}
+warning_rows = []
+
+def fit_and_predict(name, X_fit, y_fit, X_eval, stage, *, with_proba=False):
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        model = clone(models[name])
+        if isinstance(model, CatBoostClassifier):
+            X_fit = prepare_catboost(X_fit, "popularity")
+            X_eval = prepare_catboost(X_eval, "popularity")
+            model.fit(X_fit, y_fit, cat_features=categorical_features)
+        else:
+            model.fit(X_fit, y_fit)
+        prediction = model.predict(X_eval).reshape(-1).astype(int)
+        probabilities = None
+        if with_proba:
+            learned_classes = list(model.classes_)
+            assert set(learned_classes) == set(classes)
+            probabilities = model.predict_proba(X_eval)[:, [learned_classes.index(c) for c in classes]]
+            assert np.isfinite(probabilities).all()
+            assert np.all((probabilities >= 0) & (probabilities <= 1))
+            np.testing.assert_allclose(probabilities.sum(axis=1), 1)
+    for warning in caught:
+        warning_rows.append({
+            "model": name, "stage": stage, "category": warning.category.__name__,
+            "message": str(warning.message),
+        })
+    assert len(prediction) == len(X_eval) and set(prediction).issubset(classes)
+    return prediction, probabilities, model
+
+def evaluate(y_true, prediction):
+    macro = dict(labels=classes, average="macro", zero_division=0)
+    return {
+        "f1_macro": f1_score(y_true, prediction, **macro),
+        "accuracy": accuracy_score(y_true, prediction),
+        "precision_macro": precision_score(y_true, prediction, **macro),
+        "recall_macro": recall_score(y_true, prediction, **macro),
+    }
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 7
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 3. Кросс-валидация
+
+Используем пять одинаковых стратифицированных фолдов для всех моделей. Для каждого обучения создаём свежий экземпляр. У классических моделей медианы, шкалы и категории оцениваются внутри Pipeline на обучающей части фолда. Стандартное отклонение метрик считаем по пяти фолдам с `ddof=0`.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 8
+Тип: code
+Номер выполнения: 4
+--- Полное содержимое ячейки ---
+folds = list(StratifiedKFold(n_splits=5, shuffle=True, random_state=42).split(X_train, y_train))
+fold_rows = []
+for fold, (fit_idx, eval_idx) in enumerate(folds, start=1):
+    for name in models:
+        prediction, _, _ = fit_and_predict(
+            name, X_train.iloc[fit_idx], y_train.iloc[fit_idx], X_train.iloc[eval_idx], f"fold {fold}",
+        )
+        fold_rows.append({"model": name, "fold": fold, **evaluate(y_train.iloc[eval_idx], prediction)})
+    print(f"Фолд {fold}: {len(fit_idx)} карточек для обучения, {len(eval_idx)} для оценки.")
+
+fold_scores = pd.DataFrame(fold_rows)
+metric_columns = ["f1_macro", "accuracy", "precision_macro", "recall_macro"]
+grouped = fold_scores.groupby("model")[metric_columns]
+cv_metrics = grouped.mean().add_suffix("_mean").join(grouped.std(ddof=0).add_suffix("_std"))
+cv_metrics = cv_metrics.sort_values("f1_macro_mean", ascending=False).reset_index()
+display(cv_metrics.round(4))
+--- Сохранённые выводы ---
+
+[Вывод 1: stream]
+Поток: stdout
+Фолд 1: 2829 карточек для обучения, 708 для оценки.
+Фолд 2: 2829 карточек для обучения, 708 для оценки.
+Фолд 3: 2830 карточек для обучения, 707 для оценки.
+Фолд 4: 2830 карточек для обучения, 707 для оценки.
+Фолд 5: 2830 карточек для обучения, 707 для оценки.
+
+
+[Вывод 2: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>model</th>
+      <th>f1_macro_mean</th>
+      <th>accuracy_mean</th>
+      <th>precision_macro_mean</th>
+      <th>recall_macro_mean</th>
+      <th>f1_macro_std</th>
+      <th>accuracy_std</th>
+      <th>precision_macro_std</th>
+      <th>recall_macro_std</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>CatBoostClassifier</td>
+      <td>0.7259</td>
+      <td>0.7218</td>
+      <td>0.7247</td>
+      <td>0.7292</td>
+      <td>0.0122</td>
+      <td>0.0141</td>
+      <td>0.0131</td>
+      <td>0.0135</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>RandomForestClassifier</td>
+      <td>0.7083</td>
+      <td>0.7040</td>
+      <td>0.7142</td>
+      <td>0.7062</td>
+      <td>0.0204</td>
+      <td>0.0212</td>
+      <td>0.0237</td>
+      <td>0.0186</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>DecisionTreeClassifier</td>
+      <td>0.6857</td>
+      <td>0.6811</td>
+      <td>0.6885</td>
+      <td>0.6845</td>
+      <td>0.0215</td>
+      <td>0.0206</td>
+      <td>0.0219</td>
+      <td>0.0226</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>LogisticRegression</td>
+      <td>0.6803</td>
+      <td>0.6746</td>
+      <td>0.6822</td>
+      <td>0.6798</td>
+      <td>0.0165</td>
+      <td>0.0175</td>
+      <td>0.0170</td>
+      <td>0.0156</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+                    model  ...  recall_macro_std
+0      CatBoostClassifier  ...            0.0135
+1  RandomForestClassifier  ...            0.0186
+2  DecisionTreeClassifier  ...            0.0226
+3      LogisticRegression  ...            0.0156
+
+[4 rows x 9 columns]
+
+========================================================================
+Ячейка 9
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 4. Оценка на validation
+
+Обучаем свежие экземпляры моделей на всём train. Сверяем показатели с `DummyClassifier`, который предсказывает самый частый класс train. В отчёте по классам support — число карточек данного фактического класса. Вероятности сохраняем в явном порядке 0, 1, 2, 3.
+
+Исходные таблицы и рисунки сохранены в проекте. Сверяем пересчитанные результаты с CSV, новые учебные результаты записываем отдельно.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 10
+Тип: code
+Номер выполнения: 5
+--- Полное содержимое ячейки ---
+validation_rows = []
+class_rows = []
+matrices = {}
+validation_models = {}
+predictions = y_val.rename("actual_class").reset_index()
+
+for name in models:
+    prediction, probabilities, fitted = fit_and_predict(name, X_train, y_train, X_val, "validation", with_proba=True)
+    validation_models[name] = fitted
+    validation_rows.append({"model": name, **evaluate(y_val, prediction)})
+    matrices[name] = confusion_matrix(y_val, prediction, labels=classes)
+    assert matrices[name].sum() == len(y_val)
+    predictions[f"{name}_predicted_class"] = prediction
+    for c in classes:
+        predictions[f"{name}_proba_{c}"] = probabilities[:, c]
+
+    report = classification_report(y_val, prediction, labels=classes, zero_division=0, output_dict=True)
+    report_table = pd.DataFrame(report).T.loc[list(map(str, classes))]
+    report_table["support"] = report_table["support"].astype(int)
+    display(Markdown(f"**{name}**"))
+    display(report_table.rename_axis("Класс").round(4))
+    for c in classes:
+        row = report[str(c)]
+        class_rows.append({
+            "model": name, "class": c, "precision": row["precision"],
+            "recall": row["recall"], "f1_score": row["f1-score"], "support": int(row["support"]),
+        })
+
+baseline = pd.read_csv(reports / "baseline_classification.csv")
+baseline["model"] = "DummyClassifier (most_frequent)"
+validation_metrics = pd.concat(
+    [pd.DataFrame(validation_rows), baseline[["model", *metric_columns]]], ignore_index=True
+).sort_values("f1_macro", ascending=False).reset_index(drop=True)
+per_class = pd.DataFrame(class_rows)
+display(validation_metrics.round(4))
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/markdown ---
+**LogisticRegression**
+--- text/plain ---
+<IPython.core.display.Markdown object>
+
+[Вывод 2: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>precision</th>
+      <th>recall</th>
+      <th>f1-score</th>
+      <th>support</th>
+    </tr>
+    <tr>
+      <th>Класс</th>
+      <th></th>
+      <th></th>
+      <th></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>0.5645</td>
+      <td>0.6000</td>
+      <td>0.5817</td>
+      <td>175</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>0.5677</td>
+      <td>0.5291</td>
+      <td>0.5477</td>
+      <td>206</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>0.7595</td>
+      <td>0.7866</td>
+      <td>0.7728</td>
+      <td>253</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>0.8559</td>
+      <td>0.8145</td>
+      <td>0.8347</td>
+      <td>124</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+       precision  recall  f1-score  support
+Класс
+0         0.5645  0.6000    0.5817      175
+1         0.5677  0.5291    0.5477      206
+2         0.7595  0.7866    0.7728      253
+3         0.8559  0.8145    0.8347      124
+
+[Вывод 3: display_data]
+--- text/markdown ---
+**DecisionTreeClassifier**
+--- text/plain ---
+<IPython.core.display.Markdown object>
+
+[Вывод 4: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>precision</th>
+      <th>recall</th>
+      <th>f1-score</th>
+      <th>support</th>
+    </tr>
+    <tr>
+      <th>Класс</th>
+      <th></th>
+      <th></th>
+      <th></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>0.6000</td>
+      <td>0.6000</td>
+      <td>0.6000</td>
+      <td>175</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>0.5806</td>
+      <td>0.6117</td>
+      <td>0.5957</td>
+      <td>206</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>0.7654</td>
+      <td>0.7352</td>
+      <td>0.7500</td>
+      <td>253</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>0.7967</td>
+      <td>0.7903</td>
+      <td>0.7935</td>
+      <td>124</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+       precision  recall  f1-score  support
+Класс
+0         0.6000  0.6000    0.6000      175
+1         0.5806  0.6117    0.5957      206
+2         0.7654  0.7352    0.7500      253
+3         0.7967  0.7903    0.7935      124
+
+[Вывод 5: display_data]
+--- text/markdown ---
+**RandomForestClassifier**
+--- text/plain ---
+<IPython.core.display.Markdown object>
+
+[Вывод 6: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>precision</th>
+      <th>recall</th>
+      <th>f1-score</th>
+      <th>support</th>
+    </tr>
+    <tr>
+      <th>Класс</th>
+      <th></th>
+      <th></th>
+      <th></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>0.6049</td>
+      <td>0.5600</td>
+      <td>0.5816</td>
+      <td>175</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>0.5902</td>
+      <td>0.5874</td>
+      <td>0.5888</td>
+      <td>206</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>0.7636</td>
+      <td>0.8300</td>
+      <td>0.7955</td>
+      <td>253</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>0.8879</td>
+      <td>0.8306</td>
+      <td>0.8583</td>
+      <td>124</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+       precision  recall  f1-score  support
+Класс
+0         0.6049  0.5600    0.5816      175
+1         0.5902  0.5874    0.5888      206
+2         0.7636  0.8300    0.7955      253
+3         0.8879  0.8306    0.8583      124
+
+[Вывод 7: display_data]
+--- text/markdown ---
+**CatBoostClassifier**
+--- text/plain ---
+<IPython.core.display.Markdown object>
+
+[Вывод 8: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>precision</th>
+      <th>recall</th>
+      <th>f1-score</th>
+      <th>support</th>
+    </tr>
+    <tr>
+      <th>Класс</th>
+      <th></th>
+      <th></th>
+      <th></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>0.6221</td>
+      <td>0.6114</td>
+      <td>0.6167</td>
+      <td>175</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>0.6100</td>
+      <td>0.5922</td>
+      <td>0.6010</td>
+      <td>206</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>0.8213</td>
+      <td>0.8538</td>
+      <td>0.8372</td>
+      <td>253</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>0.8537</td>
+      <td>0.8468</td>
+      <td>0.8502</td>
+      <td>124</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+       precision  recall  f1-score  support
+Класс
+0         0.6221  0.6114    0.6167      175
+1         0.6100  0.5922    0.6010      206
+2         0.8213  0.8538    0.8372      253
+3         0.8537  0.8468    0.8502      124
+
+[Вывод 9: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>model</th>
+      <th>f1_macro</th>
+      <th>accuracy</th>
+      <th>precision_macro</th>
+      <th>recall_macro</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>CatBoostClassifier</td>
+      <td>0.7263</td>
+      <td>0.7256</td>
+      <td>0.7268</td>
+      <td>0.7260</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>RandomForestClassifier</td>
+      <td>0.7060</td>
+      <td>0.7018</td>
+      <td>0.7117</td>
+      <td>0.7020</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>DecisionTreeClassifier</td>
+      <td>0.6848</td>
+      <td>0.6794</td>
+      <td>0.6857</td>
+      <td>0.6843</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>LogisticRegression</td>
+      <td>0.6842</td>
+      <td>0.6781</td>
+      <td>0.6869</td>
+      <td>0.6826</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>DummyClassifier (most_frequent)</td>
+      <td>0.1251</td>
+      <td>0.3338</td>
+      <td>0.0834</td>
+      <td>0.2500</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+                             model  ...  recall_macro
+0               CatBoostClassifier  ...        0.7260
+1           RandomForestClassifier  ...        0.7020
+2           DecisionTreeClassifier  ...        0.6843
+3               LogisticRegression  ...        0.6826
+4  DummyClassifier (most_frequent)  ...        0.2500
+
+[5 rows x 5 columns]
+
+========================================================================
+Ячейка 11
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 5. Визуализация качества
+
+Сравниваем F1-macro на validation с baseline и с результатами CV. Отрезки на CV показывают одно стандартное отклонение по фолдам. Матрицы ошибок читаются по строкам фактических классов и столбцам предсказанных. После нормализации каждая строка показывает доли внутри соответствующего фактического класса.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 12
+Тип: code
+Номер выполнения: 6
+--- Полное содержимое ячейки ---
+ax = validation_metrics.set_index("model")["f1_macro"].plot.barh(figsize=(9, 4))
+ax.invert_yaxis()
+ax.set(title="F1-macro на validation · эксперимент A", xlabel="F1-macro", ylabel="")
+ax.figure.tight_layout()
+show_figure(ax.figure)
+
+comparison = cv_metrics[["model", "f1_macro_mean", "f1_macro_std"]].merge(
+    validation_metrics[["model", "f1_macro"]], on="model", validate="one_to_one"
+)
+comparison["validation_minus_cv"] = comparison["f1_macro"] - comparison["f1_macro_mean"]
+display(comparison.round(4))
+positions = np.arange(len(comparison))
+fig, ax = plt.subplots(figsize=(10, 5))
+ax.bar(positions - .19, comparison["f1_macro_mean"], width=.38, label="CV, среднее ± SD",
+       yerr=comparison["f1_macro_std"], capsize=4)
+ax.bar(positions + .19, comparison["f1_macro"], width=.38, label="Validation")
+ax.set(title="F1-macro: кросс-валидация и validation", ylabel="F1-macro")
+ax.set_xticks(positions, comparison["model"], rotation=15, ha="right")
+ax.legend()
+fig.tight_layout()
+show_figure(fig)
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+[Графический вывод присутствует: image/png. Исходная визуализация.]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+[Вывод 2: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>model</th>
+      <th>f1_macro_mean</th>
+      <th>f1_macro_std</th>
+      <th>f1_macro</th>
+      <th>validation_minus_cv</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>CatBoostClassifier</td>
+      <td>0.7259</td>
+      <td>0.0122</td>
+      <td>0.7263</td>
+      <td>0.0004</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>RandomForestClassifier</td>
+      <td>0.7083</td>
+      <td>0.0204</td>
+      <td>0.7060</td>
+      <td>-0.0023</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>DecisionTreeClassifier</td>
+      <td>0.6857</td>
+      <td>0.0215</td>
+      <td>0.6848</td>
+      <td>-0.0009</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>LogisticRegression</td>
+      <td>0.6803</td>
+      <td>0.0165</td>
+      <td>0.6842</td>
+      <td>0.0040</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+                    model  f1_macro_mean  ...  f1_macro  validation_minus_cv
+0      CatBoostClassifier         0.7259  ...    0.7263               0.0004
+1  RandomForestClassifier         0.7083  ...    0.7060              -0.0023
+2  DecisionTreeClassifier         0.6857  ...    0.6848              -0.0009
+3      LogisticRegression         0.6803  ...    0.6842               0.0040
+
+[4 rows x 5 columns]
+
+[Вывод 3: display_data]
+[Графический вывод присутствует: image/png. Исходная визуализация.]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 13
+Тип: code
+Номер выполнения: 7
+--- Полное содержимое ячейки ---
+for normalized in (False, True):
+    fig, axes = plt.subplots(2, 2, figsize=(11, 9), layout="constrained")
+    vmax = 1 if normalized else max(matrix.max() for matrix in matrices.values())
+    for ax, (name, matrix) in zip(axes.flat, matrices.items()):
+        values = matrix / matrix.sum(axis=1, keepdims=True) if normalized else matrix
+        sns.heatmap(values, annot=True, fmt=".2f" if normalized else "d", cmap="Blues",
+                    vmin=0, vmax=vmax, xticklabels=classes, yticklabels=classes, ax=ax)
+        ax.set(title=name, xlabel="Предсказанный класс", ylabel="Фактический класс")
+    fig.suptitle("Матрицы ошибок: " + ("доли по строкам" if normalized else "число карточек"))
+    show_figure(fig)
+
+fig, ax = plt.subplots(figsize=(10, 5))
+sns.barplot(data=per_class, x="class", y="f1_score", hue="model", errorbar=None, ax=ax)
+ax.set(title="F1-score по классам на validation", xlabel="Фактический класс",
+       ylabel="F1-score")
+ax.legend(title="Модель")
+fig.tight_layout()
+show_figure(fig)
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+[Графический вывод присутствует: image/png. Исходная визуализация.]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+[Вывод 2: display_data]
+[Графический вывод присутствует: image/png. Исходная визуализация.]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+[Вывод 3: display_data]
+[Графический вывод присутствует: image/png. Исходная визуализация.]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 14
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 6. Анализ ошибок
+
+Считаем соседними ошибки с разницей кодов в один класс. Ошибки с разницей в два или три класса показываем отдельно. Частые ошибки считаем по направлению, от фактического класса к предсказанному.
+
+Соседние классы соответствуют соседним диапазонам отзывов. Такая ошибка обычно меньше меняет интерпретацию уровня популярности, чем переход на несколько классов. F1-macro учитывает оба случая как ошибки, поэтому расстояние между классами анализируем отдельно.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 15
+Тип: code
+Номер выполнения: 8
+--- Полное содержимое ячейки ---
+distance = np.abs(np.subtract.outer(classes, classes))
+error_rows = []
+for name, matrix in matrices.items():
+    off_diagonal = matrix.copy()
+    np.fill_diagonal(off_diagonal, 0)
+    most_frequent = np.argwhere(off_diagonal == off_diagonal.max())
+    directions = ", ".join(f"{classes[i]}→{classes[j]}" for i, j in most_frequent if i != j)
+    adjacent = int(matrix[distance == 1].sum())
+    far = int(matrix[distance >= 2].sum())
+    error_rows.append({
+        "Модель": name, "Ошибок": adjacent + far, "Соседние (±1)": adjacent,
+        "Дальние (≥2)": far, "Доля соседних, %": 100 * adjacent / (adjacent + far),
+        "Частое направление": directions, "Карточек в каждом направлении": int(off_diagonal.max()),
+    })
+errors = pd.DataFrame(error_rows).set_index("Модель")
+display(errors.round(2))
+
+if warning_rows:
+    with pd.option_context("display.max_colwidth", None):
+        display(pd.DataFrame(warning_rows))
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Ошибок</th>
+      <th>Соседние (±1)</th>
+      <th>Дальние (≥2)</th>
+      <th>Доля соседних, %</th>
+      <th>Частое направление</th>
+      <th>Карточек в каждом направлении</th>
+    </tr>
+    <tr>
+      <th>Модель</th>
+      <th></th>
+      <th></th>
+      <th></th>
+      <th></th>
+      <th></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>LogisticRegression</th>
+      <td>244</td>
+      <td>176</td>
+      <td>68</td>
+      <td>72.13</td>
+      <td>1→0</td>
+      <td>57</td>
+    </tr>
+    <tr>
+      <th>DecisionTreeClassifier</th>
+      <td>243</td>
+      <td>171</td>
+      <td>72</td>
+      <td>70.37</td>
+      <td>0→1</td>
+      <td>49</td>
+    </tr>
+    <tr>
+      <th>RandomForestClassifier</th>
+      <td>226</td>
+      <td>171</td>
+      <td>55</td>
+      <td>75.66</td>
+      <td>0→1</td>
+      <td>51</td>
+    </tr>
+    <tr>
+      <th>CatBoostClassifier</th>
+      <td>208</td>
+      <td>155</td>
+      <td>53</td>
+      <td>74.52</td>
+      <td>0→1</td>
+      <td>49</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+                        Ошибок  ...  Карточек в каждом направлении
+Модель                          ...
+LogisticRegression         244  ...                             57
+DecisionTreeClassifier     243  ...                             49
+RandomForestClassifier     226  ...                             51
+CatBoostClassifier         208  ...                             49
+
+[4 rows x 6 columns]
+
+========================================================================
+Ячейка 16
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+Проверяем воспроизводимость исходных результатов перед дополнительными учебными экспериментами.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 17
+Тип: code
+Номер выполнения: 9
+--- Полное содержимое ячейки ---
+assert predictions.shape == (758, 22) and predictions["sku"].is_unique
+assert predictions["sku"].tolist() == y_val.index.tolist()
+for filename, table in {
+    "popularity_classification_cv.csv": cv_metrics,
+    "popularity_classification_validation.csv": validation_metrics,
+    "popularity_classification_per_class.csv": per_class,
+    "popularity_classification_predictions.csv": predictions,
+}.items():
+    previous = pd.read_csv(reports / filename)
+    pd.testing.assert_frame_equal(table, previous, check_exact=False, rtol=1e-10, atol=1e-12)
+    print(f"{filename}: исходные результаты воспроизведены.")
+--- Сохранённые выводы ---
+
+[Вывод 1: stream]
+Поток: stdout
+popularity_classification_cv.csv: исходные результаты воспроизведены.
+popularity_classification_validation.csv: исходные результаты воспроизведены.
+popularity_classification_per_class.csv: исходные результаты воспроизведены.
+popularity_classification_predictions.csv: исходные результаты воспроизведены.
+
+
+========================================================================
+Ячейка 18
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 7. Логистическая регрессия и регуляризация
+
+Сравниваем multinomial и One-vs-Rest на одинаковых фолдах и при одинаковом C. Параметр C обратно пропорционален силе L2-регуляризации. Используем lbfgs: он поддерживает многоклассовую функцию потерь, а OneVsRestClassifier явно обучает по одному бинарному классификатору на класс.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 19
+Тип: code
+Номер выполнения: 10
+--- Полное содержимое ячейки ---
+def train_cv_scores(estimator):
+    train_scores, cv_scores = [], []
+    for fit_idx, eval_idx in folds:
+        fit_x, fit_y = X_train.iloc[fit_idx], y_train.iloc[fit_idx]
+        model = clone(estimator).fit(fit_x, fit_y)
+        train_scores.append(f1_score(fit_y, model.predict(fit_x), average="macro"))
+        cv_scores.append(f1_score(y_train.iloc[eval_idx], model.predict(X_train.iloc[eval_idx]),
+                                  average="macro"))
+    return {
+        "train_f1_macro_mean": np.mean(train_scores),
+        "cv_f1_macro_mean": np.mean(cv_scores),
+        "cv_f1_macro_std": np.std(cv_scores, ddof=0),
+    }
+
+def linear_pipeline(model):
+    return Pipeline([("preprocessing", make_linear_preprocessor("popularity")), ("model", model)])
+
+def logistic_model(scheme, c):
+    model = LogisticRegression(C=c, max_iter=1000, random_state=42)
+    if scheme == "OvR":
+        model = OneVsRestClassifier(model)
+    return linear_pipeline(model)
+
+course_figures = reports / "figures" / "classification_course"
+course_figures.mkdir(parents=True, exist_ok=True)
+
+c_values = [0.001, 0.01, 0.1, 1, 10, 100]
+logistic_results = pd.DataFrame([
+    {"scheme": scheme, "C": c, **train_cv_scores(logistic_model(scheme, c))}
+    for scheme in ("multinomial", "OvR") for c in c_values
+])
+display(logistic_results.round(4))
+
+fig, axes = plt.subplots(1, 2, figsize=(9, 3.8), sharey=True, layout="constrained")
+for ax, (scheme, rows) in zip(axes, logistic_results.groupby("scheme", sort=False)):
+    ax.semilogx(rows.C, rows.train_f1_macro_mean, "o-", label="Train")
+    ax.semilogx(rows.C, rows.cv_f1_macro_mean, "o-", label="CV")
+    ax.set(title=scheme, xlabel="C", ylabel="F1-macro")
+    ax.legend()
+fig.savefig(course_figures / "01_logistic_c_f1.png", dpi=200)
+plt.show()
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>scheme</th>
+      <th>C</th>
+      <th>train_f1_macro_mean</th>
+      <th>cv_f1_macro_mean</th>
+      <th>cv_f1_macro_std</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>multinomial</td>
+      <td>0.001</td>
+      <td>0.2946</td>
+      <td>0.2841</td>
+      <td>0.0076</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>multinomial</td>
+      <td>0.010</td>
+      <td>0.3624</td>
+      <td>0.3472</td>
+      <td>0.0149</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>multinomial</td>
+      <td>0.100</td>
+      <td>0.6351</td>
+      <td>0.5883</td>
+      <td>0.0173</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>multinomial</td>
+      <td>1.000</td>
+      <td>0.7493</td>
+      <td>0.6803</td>
+      <td>0.0165</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>multinomial</td>
+      <td>10.000</td>
+      <td>0.7693</td>
+      <td>0.6870</td>
+      <td>0.0137</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>multinomial</td>
+      <td>100.000</td>
+      <td>0.7747</td>
+      <td>0.6933</td>
+      <td>0.0113</td>
+    </tr>
+    <tr>
+      <th>6</th>
+      <td>OvR</td>
+      <td>0.001</td>
+      <td>0.2878</td>
+      <td>0.2777</td>
+      <td>0.0070</td>
+    </tr>
+    <tr>
+      <th>7</th>
+      <td>OvR</td>
+      <td>0.010</td>
+      <td>0.3414</td>
+      <td>0.3283</td>
+      <td>0.0117</td>
+    </tr>
+    <tr>
+      <th>8</th>
+      <td>OvR</td>
+      <td>0.100</td>
+      <td>0.5975</td>
+      <td>0.5566</td>
+      <td>0.0144</td>
+    </tr>
+    <tr>
+      <th>9</th>
+      <td>OvR</td>
+      <td>1.000</td>
+      <td>0.7410</td>
+      <td>0.6769</td>
+      <td>0.0179</td>
+    </tr>
+    <tr>
+      <th>10</th>
+      <td>OvR</td>
+      <td>10.000</td>
+      <td>0.7662</td>
+      <td>0.6905</td>
+      <td>0.0151</td>
+    </tr>
+    <tr>
+      <th>11</th>
+      <td>OvR</td>
+      <td>100.000</td>
+      <td>0.7701</td>
+      <td>0.6910</td>
+      <td>0.0120</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+         scheme        C  ...  cv_f1_macro_mean  cv_f1_macro_std
+0   multinomial    0.001  ...            0.2841           0.0076
+1   multinomial    0.010  ...            0.3472           0.0149
+2   multinomial    0.100  ...            0.5883           0.0173
+3   multinomial    1.000  ...            0.6803           0.0165
+4   multinomial   10.000  ...            0.6870           0.0137
+5   multinomial  100.000  ...            0.6933           0.0113
+6           OvR    0.001  ...            0.2777           0.0070
+7           OvR    0.010  ...            0.3283           0.0117
+8           OvR    0.100  ...            0.5566           0.0144
+9           OvR    1.000  ...            0.6769           0.0179
+10          OvR   10.000  ...            0.6905           0.0151
+11          OvR  100.000  ...            0.6910           0.0120
+
+[12 rows x 5 columns]
+
+[Вывод 2: display_data]
+[Графический вывод присутствует: image/png. Файл: classification_figures/01_logistic_c_f1.png]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 20
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 8. Метод ближайших соседей
+
+KNN голосует по классам k ближайших карточек. При uniform голоса равны, при distance ближайшие карточки получают больший вес. Малое k делает классификатор чувствительным к локальным различиям, большое k сглаживает границу классов. Стандартизируем числовые признаки. В многомерном one-hot несколько несовпадений категорий могут дать заметный вклад в расстояние. Стандартизация чисел сама по себе этот эффект не устраняет.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 21
+Тип: code
+Номер выполнения: 11
+--- Полное содержимое ячейки ---
+def knn_model(k, weights, p):
+    return linear_pipeline(KNeighborsClassifier(n_neighbors=k, weights=weights, p=p))
+
+knn_results = pd.DataFrame([
+    {"n_neighbors": k, "weights": weights, "p": p, **train_cv_scores(knn_model(k, weights, p))}
+    for weights in ("uniform", "distance") for p in (1, 2) for k in (1, 3, 5, 10, 20, 50)
+])
+display(knn_results.round(4))
+
+fig, axes = plt.subplots(2, 2, figsize=(9, 6), sharex=True, sharey=True, layout="constrained")
+for ax, ((weights, p), rows) in zip(axes.flat, knn_results.groupby(["weights", "p"], sort=False)):
+    ax.plot(rows.n_neighbors, rows.train_f1_macro_mean, "o-", label="Train")
+    ax.plot(rows.n_neighbors, rows.cv_f1_macro_mean, "o-", label="CV")
+    ax.set(title=f"{weights}, p={p}", xlabel="Число соседей", ylabel="F1-macro")
+axes[0, 0].legend()
+fig.savefig(course_figures / "02_knn_neighbors_f1.png", dpi=200)
+plt.show()
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>n_neighbors</th>
+      <th>weights</th>
+      <th>p</th>
+      <th>train_f1_macro_mean</th>
+      <th>cv_f1_macro_mean</th>
+      <th>cv_f1_macro_std</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>1</td>
+      <td>uniform</td>
+      <td>1</td>
+      <td>0.9949</td>
+      <td>0.6664</td>
+      <td>0.0090</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>3</td>
+      <td>uniform</td>
+      <td>1</td>
+      <td>0.8215</td>
+      <td>0.6397</td>
+      <td>0.0092</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>5</td>
+      <td>uniform</td>
+      <td>1</td>
+      <td>0.7616</td>
+      <td>0.6229</td>
+      <td>0.0149</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>10</td>
+      <td>uniform</td>
+      <td>1</td>
+      <td>0.6821</td>
+      <td>0.5842</td>
+      <td>0.0127</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>20</td>
+      <td>uniform</td>
+      <td>1</td>
+      <td>0.6052</td>
+      <td>0.5378</td>
+      <td>0.0109</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>50</td>
+      <td>uniform</td>
+      <td>1</td>
+      <td>0.4917</td>
+      <td>0.4611</td>
+      <td>0.0093</td>
+    </tr>
+    <tr>
+      <th>6</th>
+      <td>1</td>
+      <td>uniform</td>
+      <td>2</td>
+      <td>0.9976</td>
+      <td>0.6608</td>
+      <td>0.0124</td>
+    </tr>
+    <tr>
+      <th>7</th>
+      <td>3</td>
+      <td>uniform</td>
+      <td>2</td>
+      <td>0.8166</td>
+      <td>0.6268</td>
+      <td>0.0076</td>
+    </tr>
+    <tr>
+      <th>8</th>
+      <td>5</td>
+      <td>uniform</td>
+      <td>2</td>
+      <td>0.7471</td>
+      <td>0.6025</td>
+      <td>0.0133</td>
+    </tr>
+    <tr>
+      <th>9</th>
+      <td>10</td>
+      <td>uniform</td>
+      <td>2</td>
+      <td>0.6581</td>
+      <td>0.5623</td>
+      <td>0.0095</td>
+    </tr>
+    <tr>
+      <th>10</th>
+      <td>20</td>
+      <td>uniform</td>
+      <td>2</td>
+      <td>0.5753</td>
+      <td>0.5133</td>
+      <td>0.0146</td>
+    </tr>
+    <tr>
+      <th>11</th>
+      <td>50</td>
+      <td>uniform</td>
+      <td>2</td>
+      <td>0.4680</td>
+      <td>0.4331</td>
+      <td>0.0114</td>
+    </tr>
+    <tr>
+      <th>12</th>
+      <td>1</td>
+      <td>distance</td>
+      <td>1</td>
+      <td>0.9949</td>
+      <td>0.6664</td>
+      <td>0.0090</td>
+    </tr>
+    <tr>
+      <th>13</th>
+      <td>3</td>
+      <td>distance</td>
+      <td>1</td>
+      <td>0.9963</td>
+      <td>0.6616</td>
+      <td>0.0066</td>
+    </tr>
+    <tr>
+      <th>14</th>
+      <td>5</td>
+      <td>distance</td>
+      <td>1</td>
+      <td>0.9977</td>
+      <td>0.6627</td>
+      <td>0.0185</td>
+    </tr>
+    <tr>
+      <th>15</th>
+      <td>10</td>
+      <td>distance</td>
+      <td>1</td>
+      <td>0.9977</td>
+      <td>0.6524</td>
+      <td>0.0167</td>
+    </tr>
+    <tr>
+      <th>16</th>
+      <td>20</td>
+      <td>distance</td>
+      <td>1</td>
+      <td>0.9977</td>
+      <td>0.6358</td>
+      <td>0.0160</td>
+    </tr>
+    <tr>
+      <th>17</th>
+      <td>50</td>
+      <td>distance</td>
+      <td>1</td>
+      <td>0.9977</td>
+      <td>0.5869</td>
+      <td>0.0146</td>
+    </tr>
+    <tr>
+      <th>18</th>
+      <td>1</td>
+      <td>distance</td>
+      <td>2</td>
+      <td>0.9976</td>
+      <td>0.6608</td>
+      <td>0.0124</td>
+    </tr>
+    <tr>
+      <th>19</th>
+      <td>3</td>
+      <td>distance</td>
+      <td>2</td>
+      <td>0.9971</td>
+      <td>0.6476</td>
+      <td>0.0115</td>
+    </tr>
+    <tr>
+      <th>20</th>
+      <td>5</td>
+      <td>distance</td>
+      <td>2</td>
+      <td>0.9977</td>
+      <td>0.6417</td>
+      <td>0.0212</td>
+    </tr>
+    <tr>
+      <th>21</th>
+      <td>10</td>
+      <td>distance</td>
+      <td>2</td>
+      <td>0.9977</td>
+      <td>0.6241</td>
+      <td>0.0138</td>
+    </tr>
+    <tr>
+      <th>22</th>
+      <td>20</td>
+      <td>distance</td>
+      <td>2</td>
+      <td>0.9977</td>
+      <td>0.5888</td>
+      <td>0.0155</td>
+    </tr>
+    <tr>
+      <th>23</th>
+      <td>50</td>
+      <td>distance</td>
+      <td>2</td>
+      <td>0.9977</td>
+      <td>0.5521</td>
+      <td>0.0111</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+    n_neighbors   weights  ...  cv_f1_macro_mean  cv_f1_macro_std
+0             1   uniform  ...            0.6664           0.0090
+1             3   uniform  ...            0.6397           0.0092
+2             5   uniform  ...            0.6229           0.0149
+3            10   uniform  ...            0.5842           0.0127
+4            20   uniform  ...            0.5378           0.0109
+5            50   uniform  ...            0.4611           0.0093
+6             1   uniform  ...            0.6608           0.0124
+7             3   uniform  ...            0.6268           0.0076
+8             5   uniform  ...            0.6025           0.0133
+9            10   uniform  ...            0.5623           0.0095
+10           20   uniform  ...            0.5133           0.0146
+11           50   uniform  ...            0.4331           0.0114
+12            1  distance  ...            0.6664           0.0090
+13            3  distance  ...            0.6616           0.0066
+14            5  distance  ...            0.6627           0.0185
+15           10  distance  ...            0.6524           0.0167
+16           20  distance  ...            0.6358           0.0160
+17           50  distance  ...            0.5869           0.0146
+18            1  distance  ...            0.6608           0.0124
+19            3  distance  ...            0.6476           0.0115
+20            5  distance  ...            0.6417           0.0212
+21           10  distance  ...            0.6241           0.0138
+22           20  distance  ...            0.5888           0.0155
+23           50  distance  ...            0.5521           0.0111
+
+[24 rows x 6 columns]
+
+[Вывод 2: display_data]
+[Графический вывод присутствует: image/png. Файл: classification_figures/02_knn_neighbors_f1.png]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 22
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 9. Глубина классификационного дерева
+
+Меняем критерий ветвления и максимальную глубину при тех же фолдах и прежней древесной предобработке. Разницу между train и CV рассматриваем вместе с уровнем обеих оценок.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 23
+Тип: code
+Номер выполнения: 12
+--- Полное содержимое ячейки ---
+def tree_model(depth, criterion):
+    return clone(models["DecisionTreeClassifier"]).set_params(
+        model__max_depth=depth, model__criterion=criterion,
+    )
+
+tree_results = pd.DataFrame([
+    {"max_depth": str(depth), "criterion": criterion,
+     **train_cv_scores(tree_model(depth, criterion))}
+    for criterion in ("gini", "entropy") for depth in (2, 4, 6, 8, 10, 15, 20, None)
+])
+display(tree_results.round(4))
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 3.8), sharey=True, layout="constrained")
+for ax, (criterion, rows) in zip(axes, tree_results.groupby("criterion", sort=False)):
+    ax.plot(rows.max_depth, rows.train_f1_macro_mean, "o-", label="Train")
+    ax.plot(rows.max_depth, rows.cv_f1_macro_mean, "o-", label="CV")
+    ax.set(title=criterion, xlabel="Максимальная глубина", ylabel="F1-macro")
+    ax.legend()
+fig.savefig(course_figures / "03_tree_depth_f1.png", dpi=200)
+plt.show()
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>max_depth</th>
+      <th>criterion</th>
+      <th>train_f1_macro_mean</th>
+      <th>cv_f1_macro_mean</th>
+      <th>cv_f1_macro_std</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>2</td>
+      <td>gini</td>
+      <td>0.3089</td>
+      <td>0.2958</td>
+      <td>0.0179</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>4</td>
+      <td>gini</td>
+      <td>0.4281</td>
+      <td>0.4115</td>
+      <td>0.0138</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>6</td>
+      <td>gini</td>
+      <td>0.4923</td>
+      <td>0.4589</td>
+      <td>0.0201</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>8</td>
+      <td>gini</td>
+      <td>0.5534</td>
+      <td>0.5075</td>
+      <td>0.0131</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>10</td>
+      <td>gini</td>
+      <td>0.6045</td>
+      <td>0.5333</td>
+      <td>0.0167</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>15</td>
+      <td>gini</td>
+      <td>0.7336</td>
+      <td>0.5779</td>
+      <td>0.0183</td>
+    </tr>
+    <tr>
+      <th>6</th>
+      <td>20</td>
+      <td>gini</td>
+      <td>0.8399</td>
+      <td>0.6315</td>
+      <td>0.0153</td>
+    </tr>
+    <tr>
+      <th>7</th>
+      <td>None</td>
+      <td>gini</td>
+      <td>0.9977</td>
+      <td>0.6857</td>
+      <td>0.0215</td>
+    </tr>
+    <tr>
+      <th>8</th>
+      <td>2</td>
+      <td>entropy</td>
+      <td>0.2831</td>
+      <td>0.2767</td>
+      <td>0.0222</td>
+    </tr>
+    <tr>
+      <th>9</th>
+      <td>4</td>
+      <td>entropy</td>
+      <td>0.4001</td>
+      <td>0.3860</td>
+      <td>0.0239</td>
+    </tr>
+    <tr>
+      <th>10</th>
+      <td>6</td>
+      <td>entropy</td>
+      <td>0.4864</td>
+      <td>0.4485</td>
+      <td>0.0205</td>
+    </tr>
+    <tr>
+      <th>11</th>
+      <td>8</td>
+      <td>entropy</td>
+      <td>0.5523</td>
+      <td>0.4988</td>
+      <td>0.0165</td>
+    </tr>
+    <tr>
+      <th>12</th>
+      <td>10</td>
+      <td>entropy</td>
+      <td>0.5977</td>
+      <td>0.5246</td>
+      <td>0.0214</td>
+    </tr>
+    <tr>
+      <th>13</th>
+      <td>15</td>
+      <td>entropy</td>
+      <td>0.7377</td>
+      <td>0.5810</td>
+      <td>0.0260</td>
+    </tr>
+    <tr>
+      <th>14</th>
+      <td>20</td>
+      <td>entropy</td>
+      <td>0.8501</td>
+      <td>0.6193</td>
+      <td>0.0210</td>
+    </tr>
+    <tr>
+      <th>15</th>
+      <td>None</td>
+      <td>entropy</td>
+      <td>0.9977</td>
+      <td>0.6630</td>
+      <td>0.0142</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+   max_depth criterion  train_f1_macro_mean  cv_f1_macro_mean  cv_f1_macro_std
+0          2      gini               0.3089            0.2958           0.0179
+1          4      gini               0.4281            0.4115           0.0138
+2          6      gini               0.4923            0.4589           0.0201
+3          8      gini               0.5534            0.5075           0.0131
+4         10      gini               0.6045            0.5333           0.0167
+5         15      gini               0.7336            0.5779           0.0183
+6         20      gini               0.8399            0.6315           0.0153
+7       None      gini               0.9977            0.6857           0.0215
+8          2   entropy               0.2831            0.2767           0.0222
+9          4   entropy               0.4001            0.3860           0.0239
+10         6   entropy               0.4864            0.4485           0.0205
+11         8   entropy               0.5523            0.4988           0.0165
+12        10   entropy               0.5977            0.5246           0.0214
+13        15   entropy               0.7377            0.5810           0.0260
+14        20   entropy               0.8501            0.6193           0.0210
+15      None   entropy               0.9977            0.6630           0.0142
+
+[Вывод 2: display_data]
+[Графический вывод присутствует: image/png. Файл: classification_figures/03_tree_depth_f1.png]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 24
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+Покажем корень и следующие два уровня исходного дерева из оценки на validation. В дереве с Gini поле **gini** показывает impurity узла, **samples** — число обучающих карточек в узле, **value** — количества карточек по классам 0, 1, 2, 3, **class** — наиболее частый класс узла. В этой версии sklearn plot_tree по умолчанию переводит доли, хранящиеся в tree_.value, в количества. Например, в корне value соответствует [820, 963, 1179, 575]. Имена в развилках — столбцы после предобработки.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 25
+Тип: code
+Номер выполнения: 13
+--- Полное содержимое ячейки ---
+tree_pipeline = validation_models["DecisionTreeClassifier"]
+tree = tree_pipeline.named_steps["model"]
+feature_names = tree_pipeline.named_steps["preprocessing"].get_feature_names_out()
+print(f"В корне {tree.tree_.n_node_samples[0]} карточек. Доли классов: {tree.tree_.value[0, 0].round(4)}.")
+fig, ax = plt.subplots(figsize=(16, 5.5), layout="constrained")
+plot_tree(tree, max_depth=2, feature_names=feature_names, class_names=list(map(str, classes)),
+          filled=True, rounded=True, fontsize=8, ax=ax)
+fig.savefig(course_figures / "04_original_tree_first_levels.png", dpi=200)
+plt.show()
+--- Сохранённые выводы ---
+
+[Вывод 1: stream]
+Поток: stdout
+В корне 3537 карточек. Доли классов: [0.2318 0.2723 0.3333 0.1626].
+
+
+[Вывод 2: display_data]
+[Графический вывод присутствует: image/png. Файл: classification_figures/04_original_tree_first_levels.png]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 26
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 10. ROC-AUC и итоговое сравнение на validation
+
+Для каждого класса ROC сравнивает его с остальными. Меняя порог для вероятности класса, получаем пары $\mathrm{FPR}=FP/(FP+TN)$ и $\mathrm{TPR}=TP/(TP+FN)$. Площадь под кривой отражает качество ранжирования. Macro AUC — среднее площадей четырёх кривых. Для исходных моделей используем вероятности, полученные в разделе 4.
+
+Лучшие C, параметры соседей и глубины выбираем по средней CV F1-macro. Для каждой схемы логистической регрессии и каждого критерия дерева показываем своего победителя. При равенстве берём первый вариант в объявленном порядке сетки. Настроенный CatBoost берём из отчётов 03_07 и сверяем SKU. Выбор итоговой модели отложен до дополнительных экспериментов с бустингом.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 27
+Тип: code
+Номер выполнения: 14
+--- Полное содержимое ячейки ---
+def auc_ovr(probabilities):
+    return roc_auc_score(y_val, probabilities, labels=classes, multi_class="ovr", average="macro")
+
+original_auc = {}
+for name in models:
+    probabilities = predictions[[f"{name}_proba_{c}" for c in classes]].to_numpy()
+    original_auc[name] = auc_ovr(probabilities)
+
+cat_probabilities = predictions[[f"CatBoostClassifier_proba_{c}" for c in classes]].to_numpy()
+fig, ax = plt.subplots(figsize=(6, 5), layout="constrained")
+for c in classes:
+    binary_target = y_val.eq(c)
+    fpr, tpr, _ = roc_curve(binary_target, cat_probabilities[:, c])
+    area = roc_auc_score(binary_target, cat_probabilities[:, c])
+    ax.plot(fpr, tpr, label=f"Класс {c}: AUC {area:.3f}")
+ax.plot([0, 1], [0, 1], "--", color="0.5")
+ax.set(xlabel="FPR", ylabel="TPR", title="ROC OvR · исходный CatBoost · validation")
+ax.legend(loc="lower right")
+fig.savefig(course_figures / "05_catboost_roc_ovr.png", dpi=200)
+plt.show()
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+[Графический вывод присутствует: image/png. Файл: classification_figures/05_catboost_roc_ovr.png]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 28
+Тип: code
+Номер выполнения: 15
+--- Полное содержимое ячейки ---
+comparison_rows = []
+for name in models:
+    cv = cv_metrics.set_index("model").loc[name]
+    scores = validation_metrics.set_index("model").loc[name, metric_columns]
+    comparison_rows.append({
+        "model": name, "configuration": "исходная",
+        "cv_f1_macro_mean": cv.f1_macro_mean, "cv_f1_macro_std": cv.f1_macro_std,
+        **scores.to_dict(), "roc_auc_ovr_macro": original_auc[name],
+    })
+
+chosen = []
+for scheme, rows in logistic_results.groupby("scheme", sort=False):
+    row = rows.loc[rows.cv_f1_macro_mean.idxmax()]
+    chosen.append(("LogisticRegression", f"{scheme}, C={row.C:g}", row, logistic_model(scheme, row.C)))
+row = knn_results.loc[knn_results.cv_f1_macro_mean.idxmax()]
+chosen.append(("KNeighborsClassifier", f"k={row.n_neighbors}, {row.weights}, p={row.p}",
+               row, knn_model(row.n_neighbors, row.weights, row.p)))
+for criterion, rows in tree_results.groupby("criterion", sort=False):
+    row = rows.loc[rows.cv_f1_macro_mean.idxmax()]
+    depth = None if row.max_depth == "None" else int(row.max_depth)
+    chosen.append(("DecisionTreeClassifier", f"{criterion}, max_depth={depth}",
+                   row, tree_model(depth, criterion)))
+
+for name, configuration, row, estimator in chosen:
+    use_original = configuration in {"multinomial, C=1", "gini, max_depth=None"}
+    fitted = validation_models[name] if use_original else estimator.fit(X_train, y_train)
+    probabilities = fitted.predict_proba(X_val)
+    assert fitted.classes_.tolist() == classes
+    comparison_rows.append({
+        "model": name, "configuration": configuration,
+        "cv_f1_macro_mean": row.cv_f1_macro_mean, "cv_f1_macro_std": row.cv_f1_macro_std,
+        **evaluate(y_val, fitted.predict(X_val)), "roc_auc_ovr_macro": auc_ovr(probabilities),
+    })
+
+tuned = pd.read_csv(reports / "popularity_classification_tuning_validation.csv").set_index("model")
+tuned_cat = tuned.loc["CatBoost · настроенный"]
+tuned_predictions = pd.read_csv(reports / "popularity_classification_tuning_predictions.csv")
+tuned_predictions = tuned_predictions.loc[tuned_predictions["model"].eq("CatBoost")].set_index("sku")
+tuned_predictions = tuned_predictions.loc[y_val.index]
+assert tuned_predictions.index.is_unique
+np.testing.assert_array_equal(tuned_predictions.actual_class, y_val)
+np.testing.assert_allclose(
+    list(evaluate(y_val, tuned_predictions.predicted_class).values()),
+    tuned_cat[["validation_f1", "accuracy", "precision_macro", "recall_macro"]].to_numpy(dtype=float),
+)
+comparison_rows.append({
+    "model": "CatBoostClassifier", "configuration": "настроенная, из 03_07",
+    "cv_f1_macro_mean": tuned_cat.cv_f1, "cv_f1_macro_std": tuned_cat.cv_std,
+    "f1_macro": tuned_cat.validation_f1, "accuracy": tuned_cat.accuracy,
+    "precision_macro": tuned_cat.precision_macro, "recall_macro": tuned_cat.recall_macro,
+    "roc_auc_ovr_macro": auc_ovr(tuned_predictions[[f"proba_{c}" for c in classes]]),
+})
+
+course_comparison = pd.DataFrame(comparison_rows).sort_values("cv_f1_macro_mean", ascending=False)
+display(course_comparison.reset_index(drop=True).round(4))
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>model</th>
+      <th>configuration</th>
+      <th>cv_f1_macro_mean</th>
+      <th>cv_f1_macro_std</th>
+      <th>f1_macro</th>
+      <th>accuracy</th>
+      <th>precision_macro</th>
+      <th>recall_macro</th>
+      <th>roc_auc_ovr_macro</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>CatBoostClassifier</td>
+      <td>настроенная, из 03_07</td>
+      <td>0.7318</td>
+      <td>0.0157</td>
+      <td>0.7180</td>
+      <td>0.7137</td>
+      <td>0.7196</td>
+      <td>0.7171</td>
+      <td>0.9076</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>CatBoostClassifier</td>
+      <td>исходная</td>
+      <td>0.7259</td>
+      <td>0.0122</td>
+      <td>0.7263</td>
+      <td>0.7256</td>
+      <td>0.7268</td>
+      <td>0.7260</td>
+      <td>0.9108</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>RandomForestClassifier</td>
+      <td>исходная</td>
+      <td>0.7083</td>
+      <td>0.0204</td>
+      <td>0.7060</td>
+      <td>0.7018</td>
+      <td>0.7117</td>
+      <td>0.7020</td>
+      <td>0.8851</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>LogisticRegression</td>
+      <td>multinomial, C=100</td>
+      <td>0.6933</td>
+      <td>0.0113</td>
+      <td>0.7067</td>
+      <td>0.7005</td>
+      <td>0.7079</td>
+      <td>0.7055</td>
+      <td>0.8955</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>LogisticRegression</td>
+      <td>OvR, C=100</td>
+      <td>0.6910</td>
+      <td>0.0120</td>
+      <td>0.6982</td>
+      <td>0.6913</td>
+      <td>0.7028</td>
+      <td>0.6942</td>
+      <td>0.8945</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>DecisionTreeClassifier</td>
+      <td>исходная</td>
+      <td>0.6857</td>
+      <td>0.0215</td>
+      <td>0.6848</td>
+      <td>0.6794</td>
+      <td>0.6857</td>
+      <td>0.6843</td>
+      <td>0.7895</td>
+    </tr>
+    <tr>
+      <th>6</th>
+      <td>DecisionTreeClassifier</td>
+      <td>gini, max_depth=None</td>
+      <td>0.6857</td>
+      <td>0.0215</td>
+      <td>0.6848</td>
+      <td>0.6794</td>
+      <td>0.6857</td>
+      <td>0.6843</td>
+      <td>0.7895</td>
+    </tr>
+    <tr>
+      <th>7</th>
+      <td>LogisticRegression</td>
+      <td>исходная</td>
+      <td>0.6803</td>
+      <td>0.0165</td>
+      <td>0.6842</td>
+      <td>0.6781</td>
+      <td>0.6869</td>
+      <td>0.6826</td>
+      <td>0.8866</td>
+    </tr>
+    <tr>
+      <th>8</th>
+      <td>KNeighborsClassifier</td>
+      <td>k=1, uniform, p=1</td>
+      <td>0.6664</td>
+      <td>0.0090</td>
+      <td>0.6544</td>
+      <td>0.6517</td>
+      <td>0.6566</td>
+      <td>0.6550</td>
+      <td>0.7684</td>
+    </tr>
+    <tr>
+      <th>9</th>
+      <td>DecisionTreeClassifier</td>
+      <td>entropy, max_depth=None</td>
+      <td>0.6630</td>
+      <td>0.0142</td>
+      <td>0.6438</td>
+      <td>0.6346</td>
+      <td>0.6500</td>
+      <td>0.6388</td>
+      <td>0.7592</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+                    model  ...  roc_auc_ovr_macro
+0      CatBoostClassifier  ...             0.9076
+1      CatBoostClassifier  ...             0.9108
+2  RandomForestClassifier  ...             0.8851
+3      LogisticRegression  ...             0.8955
+4      LogisticRegression  ...             0.8945
+5  DecisionTreeClassifier  ...             0.7895
+6  DecisionTreeClassifier  ...             0.7895
+7      LogisticRegression  ...             0.8866
+8    KNeighborsClassifier  ...             0.7684
+9  DecisionTreeClassifier  ...             0.7592
+
+[10 rows x 9 columns]
+
+========================================================================
+Ячейка 29
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 11. Сохранение результатов
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 30
+Тип: code
+Номер выполнения: 16
+--- Полное содержимое ячейки ---
+for filename, table in {
+    "popularity_classification_logistic_c.csv": logistic_results,
+    "popularity_classification_knn.csv": knn_results,
+    "popularity_classification_tree_depth.csv": tree_results,
+    "popularity_classification_course_comparison.csv": course_comparison,
+}.items():
+    table.to_csv(reports / filename, index=False)
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 31
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 12. Выводы
+
+- **Логистическая регрессия.** Обе схемы достигли максимальной CV F1-macro при C=100 на проверенной сетке. Multinomial дала 0,6933 в CV и 0,7067 на validation, OvR — 0,6910 и 0,6982. При сильном штрафе C=0,001 оценки обеих схем заметно ниже. При фиксированном C ни одна схема не лидировала по CV во всех точках сетки.
+- **KNN.** Наименьшее проверенное k=1 с манхэттенским расстоянием дало CV F1-macro 0,6664. При одном соседе оба вида голосования совпадают. При k>1 взвешивание по расстоянию повышало CV F1-macro по сравнению с равными весами при том же p. Манхэттенское расстояние дало более высокую CV F1-macro, чем евклидово, при одинаковых k и весах в этой сетке. Почти единичная оценка train при k=1 и заметно меньшая CV показывают чувствительность модели к отдельным карточкам.
+- **Дерево.** При глубине 2 низкие оценки и на train, и в CV согласуются с недообучением. При снятии ограничения оценка train у обоих критериев приблизилась к 1, а разрыв с CV вырос. При этом CV F1-macro в проверенном диапазоне выросла и достигла максимума без ограничения глубины: 0,6857 у Gini и 0,6630 у Entropy. Разрыв указывает на переобучение относительно train, но проверенные ограничения глубины не улучшили CV.
+- **Ошибки.** У всех четырёх исходных моделей F1 классов 0 и 1 ниже, чем у классов 2 и 3. Самое частое направление ошибки — 0→1 у дерева, леса и CatBoost, 1→0 у логистической регрессии. У исходного CatBoost 155 из 208 ошибок соседние. Перепутать соседние диапазоны отзывов обычно менее существенно для оценки уровня популярности, чем принять карточку из самого низкого диапазона за карточку из самого высокого. Поэтому наряду с общей F1-macro полезно смотреть матрицу ошибок.
+- **CatBoost.** Настроенная версия из 03_07 выше по CV F1-macro (0,7318 против 0,7259). На validation у исходной версии выше F1-macro (0,7263 против 0,7180) и ROC-AUC macro (0,9108 против 0,9076). Эти оценки нужны для сравнения, выбор итоговой модели остаётся открытым до экспериментов с бустингом.
+--- Сохранённые выводы ---
+(нет)

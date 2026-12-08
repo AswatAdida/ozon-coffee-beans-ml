@@ -1,0 +1,1180 @@
+Источник: notebooks/03_07_popularity_classification_tuning.ipynb
+
+
+========================================================================
+Ячейка 1
+Тип: markdown
+Номер выполнения: —
+# 3.7.2. Подбор гиперпараметров классификации популярности
+
+Подбираем параметры Random Forest и CatBoost по средней F1-macro на пяти фолдах train эксперимента A. После выбора параметров сравниваем исходные и настроенные модели на validation.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 2
+Тип: code
+Номер выполнения: 2
+from pathlib import Path
+import json
+import sys
+from time import perf_counter
+
+from IPython.display import Markdown, display
+from catboost import CatBoostClassifier
+from joblib import cpu_count, parallel_config
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from sklearn.base import clone
+from sklearn.dummy import DummyClassifier
+from sklearn.ensemble import RandomForestClassifier
+from sklearn.metrics import (
+    accuracy_score, classification_report, confusion_matrix, f1_score,
+    precision_score, recall_score,
+)
+from sklearn.model_selection import GridSearchCV, ParameterGrid, StratifiedKFold, cross_validate
+from sklearn.pipeline import Pipeline
+
+root = Path.cwd()
+if root.name == "notebooks":
+    root = root.parent
+assert Path(sys.prefix).resolve() == (root / ".venv").resolve(), "Требуется проектное .venv"
+sys.path.insert(0, str(root))
+
+from src.preprocessing import (
+    categorical_features, make_tree_preprocessor, popularity_features,
+    prepare_catboost, price_features,
+)
+
+sns.set_theme(style="whitegrid")
+reports = root / "reports"
+figure_dir = reports / "figures/classification_tuning"
+file_prefix = "popularity_classification_tuning_"
+print(sys.executable)
+
+def save_csv(table, suffix):
+    table.to_csv(reports / f"{file_prefix}{suffix}.csv", index=False)
+
+def save_and_show(fig, filename):
+    figure_dir.mkdir(parents=True, exist_ok=True)
+    fig.savefig(figure_dir / filename, dpi=200, bbox_inches="tight")
+    plt.show()
+    plt.close(fig)
+--- Сохранённые выводы ---
+[Вывод 1: stream]
+/home/aswatadida/projects/ozon-coffee-beans-ml/.venv/bin/python
+
+
+========================================================================
+Ячейка 3
+Тип: markdown
+Номер выполнения: —
+## 1. Данные и фолды
+
+Классы 0, 1, 2 и 3 соответствуют 0–99, 100–999, 1000–9999 и 10 000+ отзывам. Используем прежние 15 признаков, включая цену, и сохраняем порядок SKU из разбиения A. Стратификация и seed совпадают с предыдущим экспериментом.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 4
+Тип: code
+Номер выполнения: 3
+data = pd.read_csv(root / "data/processed/coffee_beans_eda.csv").set_index("sku")
+split = pd.read_csv(root / "data/splits/random_split.csv")
+split = split.loc[split["split"].isin(["train", "validation"])]
+assert split["sku"].is_unique and data.index.is_unique
+
+train = data.loc[split.loc[split["split"].eq("train"), "sku"]]
+validation = data.loc[split.loc[split["split"].eq("validation"), "sku"]]
+assert (len(train), len(validation)) == (3537, 758)
+assert len(popularity_features) == 15 and popularity_features == [*price_features, "price"]
+assert set(popularity_features).isdisjoint({
+    "popularity_class", "popularity_level", "reviews_count", "reviews_was_missing",
+    "rating", "rating_count", "price_per_kg", "is_outlier_price", "data_quality_flags",
+})
+
+X_train, X_val = train[popularity_features], validation[popularity_features]
+y_train, y_val = train["popularity_class"], validation["popularity_class"]
+classes = [0, 1, 2, 3]
+assert all(y.notna().all() and set(y) == set(classes) for y in (y_train, y_val))
+counts = pd.DataFrame({
+    "train": y_train.value_counts().reindex(classes),
+    "validation": y_val.value_counts().reindex(classes),
+}).rename_axis("Класс")
+display(counts)
+
+cv = StratifiedKFold(n_splits=5, shuffle=True, random_state=42)
+folds = list(cv.split(X_train, y_train))
+np.testing.assert_array_equal(
+    np.sort(np.concatenate([eval_idx for _, eval_idx in folds])), np.arange(len(X_train))
+)
+assert all(
+    not np.intersect1d(fit_idx, eval_idx).size
+    and set(y_train.iloc[fit_idx]) == set(y_train.iloc[eval_idx]) == set(classes)
+    for fit_idx, eval_idx in folds
+)
+assert X_train.index.intersection(X_val.index).empty
+print(f"Train: {X_train.shape}, validation: {X_val.shape}. Фолдов: {len(folds)}.")
+
+X_train_cat = prepare_catboost(X_train, "popularity")
+X_val_cat = prepare_catboost(X_val, "popularity")
+--- Сохранённые выводы ---
+[Вывод 1: display_data]
+--- text/plain ---
+       train  validation
+Класс
+0        820         175
+1        963         206
+2       1179         253
+3        575         124
+[Вывод 2: stream]
+Train: (3537, 15), validation: (758, 15). Фолдов: 5.
+
+
+========================================================================
+Ячейка 5
+Тип: markdown
+Номер выполнения: —
+## 2. Модели и сетки
+
+Лес получает исходные признаки через Pipeline. Медианы и one-hot обучаются на обучающей части каждого фолда. Для CatBoost заполняем категориальные пропуски по прежнему правилу и передаём имена категорий в `fit`. Исходный CatBoost хранится без заданного `learning_rate`.
+
+Для леса используем до двух процессов с одним потоком на модель и ограничиваем число отправленных задач. CatBoost обучается последовательно с числом потоков до четырёх. Итого 48 конфигураций, 240 обучений на фолдах и два refit.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 6
+Тип: code
+Номер выполнения: 4
+rf_param_grid = {
+    "n_estimators": [100, 200],
+    "max_depth": [None, 10, 20],
+    "min_samples_split": [2, 5],
+    "min_samples_leaf": [1, 2],
+}
+catboost_param_grid = {
+    "iterations": [500, 1000],
+    "depth": [4, 6, 8],
+    "learning_rate": [0.03, 0.1],
+    "l2_leaf_reg": [3, 5],
+}
+models = {
+    "rf": Pipeline([
+        ("preprocessing", make_tree_preprocessor("popularity")),
+        ("model", RandomForestClassifier(n_estimators=100, random_state=42,
+                                         max_features="sqrt", n_jobs=1)),
+    ]),
+    "catboost": CatBoostClassifier(
+        random_seed=42, verbose=False, allow_writing_files=False,
+        thread_count=min(4, cpu_count()),
+    ),
+}
+short_grids = {"rf": rf_param_grid, "catboost": catboost_param_grid}
+prefixes = {"rf": "model__", "catboost": ""}
+grids = {
+    key: {prefixes[key] + param: values for param, values in grid.items()}
+    for key, grid in short_grids.items()
+}
+train_inputs = {"rf": X_train, "catboost": X_train_cat}
+val_inputs = {"rf": X_val, "catboost": X_val_cat}
+fit_params = {"rf": {}, "catboost": {"cat_features": categorical_features}}
+jobs = {"rf": min(2, cpu_count()), "catboost": 1}
+labels = {"rf": "Random Forest", "catboost": "CatBoost"}
+previous_names = {"rf": "RandomForestClassifier", "catboost": "CatBoostClassifier"}
+assert [len(ParameterGrid(grid)) for grid in grids.values()] == [24, 24]
+assert "learning_rate" not in models["catboost"].get_params()
+
+macro = dict(labels=classes, average="macro", zero_division=0)
+
+def evaluate(y_true, prediction):
+    return {
+        "f1_macro": f1_score(y_true, prediction, **macro),
+        "accuracy": accuracy_score(y_true, prediction),
+        "precision_macro": precision_score(y_true, prediction, **macro),
+        "recall_macro": recall_score(y_true, prediction, **macro),
+    }
+
+def checked_predictions(model, X):
+    prediction = model.predict(X).ravel().astype(int)
+    learned_classes = np.asarray(model.classes_)
+    np.testing.assert_array_equal(np.sort(learned_classes), classes)
+    columns = [list(learned_classes).index(c) for c in classes]
+    probabilities = model.predict_proba(X)[:, columns]
+    assert probabilities.shape == (len(X), len(classes))
+    assert np.isfinite(probabilities).all() and ((0 <= probabilities) & (probabilities <= 1)).all()
+    np.testing.assert_allclose(probabilities.sum(axis=1), 1)
+    np.testing.assert_array_equal(prediction, np.asarray(classes)[probabilities.argmax(axis=1)])
+    return prediction, probabilities
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 7
+Тип: markdown
+Номер выполнения: —
+## 3. Пробные обучения на первом фолде
+
+Для каждой модели проверяем одну лёгкую и одну тяжёлую конфигурацию через GridSearchCV. Отдельно клонируем модель и сверяем train и CV F1-macro с прямым расчётом. На отложенной части проверяем порядок классов и вероятности. Оценка времени использует более медленный замер для каждой модели, 120 обучений на модель, один refit и запас 25%. Параллельное ускорение леса в оценку не входит.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 8
+Тип: code
+Номер выполнения: 5
+pilot_configs = {
+    "rf": [
+        dict(n_estimators=100, max_depth=10, min_samples_split=5, min_samples_leaf=2),
+        dict(n_estimators=200, max_depth=None, min_samples_split=2, min_samples_leaf=1),
+    ],
+    "catboost": [
+        dict(iterations=500, depth=4, learning_rate=0.1, l2_leaf_reg=3),
+        dict(iterations=1000, depth=8, learning_rate=0.03, l2_leaf_reg=3),
+    ],
+}
+fit_idx, eval_idx = folds[0]
+pilot_rows = []
+for key, estimator in models.items():
+    X = train_inputs[key]
+    for size, params in zip(("лёгкая", "тяжёлая"), pilot_configs[key]):
+        singleton = {prefixes[key] + name: [value] for name, value in params.items()}
+        probe = GridSearchCV(
+            estimator, singleton, scoring="f1_macro", cv=[folds[0]], refit=True,
+            return_train_score=True, error_score="raise", n_jobs=1,
+        )
+        probe.fit(X, y_train, **fit_params[key])
+        fold_model = clone(estimator).set_params(**probe.best_params_)
+        fold_model.fit(X.iloc[fit_idx], y_train.iloc[fit_idx], **fit_params[key])
+        prediction, _ = checked_predictions(fold_model, X.iloc[eval_idx])
+        checked_predictions(probe.best_estimator_, X.iloc[eval_idx])
+        direct_f1 = f1_score(y_train.iloc[eval_idx], prediction, **macro)
+        direct_train = f1_score(y_train.iloc[fit_idx], fold_model.predict(X.iloc[fit_idx]).ravel(), **macro)
+        scores = probe.cv_results_
+        np.testing.assert_allclose(
+            [probe.best_score_, scores["mean_train_score"][0]], [direct_f1, direct_train],
+            atol=1e-12, rtol=0,
+        )
+        pilot_rows.append({
+            "model": key, "configuration": size, "train_f1": direct_train, "cv_f1": direct_f1,
+            "fit_seconds": scores["mean_fit_time"][0], "score_seconds": scores["mean_score_time"][0],
+            "refit_seconds": probe.refit_time_,
+        })
+
+pilot = pd.DataFrame(pilot_rows)
+with pd.option_context("display.max_columns", None):
+    display(pilot.round(4))
+estimate_minutes = pilot.assign(
+    fold_seconds=pilot["fit_seconds"] + 2 * pilot["score_seconds"]
+).groupby("model").agg({"fold_seconds": "max", "refit_seconds": "max"})
+estimate_minutes["minutes"] = 1.25 * (
+    120 * estimate_minutes["fold_seconds"] + estimate_minutes["refit_seconds"]
+) / 60
+display(estimate_minutes[["minutes"]].round(1))
+print(f"Оценка полного поиска: {estimate_minutes['minutes'].sum():.1f} мин.")
+print("Скоринг, клонирование, refit и порядок вероятностей проверены.")
+--- Сохранённые выводы ---
+[Вывод 1: display_data]
+--- text/plain ---
+      model configuration  train_f1   cv_f1  fit_seconds  score_seconds  \
+0        rf        лёгкая    0.5884  0.5006       0.2808         0.0399
+1        rf       тяжёлая    0.9980  0.7054       2.2632         0.0501
+2  catboost        лёгкая    0.7919  0.6887       1.9073         0.0079
+3  catboost       тяжёлая    0.8394  0.7288      13.6738         0.0114
+
+   refit_seconds
+0         0.3023
+1         3.1397
+2         2.3730
+3        14.9903
+[Вывод 2: display_data]
+--- text/plain ---
+          minutes
+model
+catboost     34.6
+rf            6.0
+[Вывод 3: stream]
+Оценка полного поиска: 40.5 мин.
+Скоринг, клонирование, refit и порядок вероятностей проверены.
+
+
+========================================================================
+Ячейка 9
+Тип: markdown
+Номер выполнения: —
+## 4. Полный Grid Search — запустить вручную
+
+Ячейка занимает время, указанное в пробной оценке. Чем выше F1-macro, тем лучше. Разрыв равен средней train F1-macro минус средняя CV F1-macro. Сохраняем CSV каждой модели сразу после её поиска. В исходных названиях sklearn столбцы `split*_test_score` и `mean_test_score` относятся к отложенной части train-фолдов.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 10
+Тип: code
+Номер выполнения: 6
+searches, all_results, best_rows, winning_params = {}, {}, [], {}
+for key, estimator in models.items():
+    search = GridSearchCV(
+        estimator, grids[key], scoring="f1_macro", cv=cv, refit=True,
+        return_train_score=True, error_score="raise", verbose=2,
+        n_jobs=jobs[key], pre_dispatch=jobs[key],
+    )
+    started = perf_counter()
+    with parallel_config(backend="loky", inner_max_num_threads=1):
+        search.fit(train_inputs[key], y_train, **fit_params[key])
+    elapsed = perf_counter() - started
+    searches[key] = search
+
+    frame = pd.DataFrame(search.cv_results_)
+    frame["gap"] = frame["mean_train_score"] - frame["mean_test_score"]
+    params = {name.removeprefix(prefixes[key]): value for name, value in search.best_params_.items()}
+    winning_params[key] = params
+    row = frame.loc[search.best_index_]
+    best_rows.append({
+        "model": labels[key], **params, "params": json.dumps(params),
+        "cv_f1": row["mean_test_score"], "cv_std": row["std_test_score"],
+        "train_f1": row["mean_train_score"], "gap": row["gap"],
+        "search_seconds": elapsed - search.refit_time_,
+        "refit_seconds": search.refit_time_, "total_seconds": elapsed,
+    })
+    all_results[key] = frame.sort_values("rank_test_score", kind="stable")
+    save_csv(all_results[key], f"{key}_cv")
+    best_params = pd.DataFrame(best_rows)
+    save_csv(best_params, "best_params")
+    display(Markdown(f"**{labels[key]}** · `{json.dumps(params)}`"))
+    top_columns = ["rank_test_score", "params", "mean_test_score", "std_test_score",
+                   "mean_train_score", "gap", "mean_fit_time"]
+    with pd.option_context("display.max_colwidth", None):
+        display(all_results[key][top_columns].head(10).round(4))
+
+with pd.option_context("display.max_colwidth", None):
+    display(best_params[["model", "params", "cv_f1", "cv_std", "train_f1", "gap",
+                         "search_seconds", "refit_seconds", "total_seconds"]].round(4))
+--- Сохранённые выводы ---
+[Вывод 1: stream]
+Fitting 5 folds for each of 24 candidates, totalling 120 fits
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=100; total time=   1.3s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=100; total time=   1.3s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=100; total time=   1.2s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=100; total time=   1.2s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=100; total time=   1.1s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=200; total time=   2.2s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=200; total time=   2.2s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=200; total time=   2.2s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=200; total time=   2.2s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=100; total time=   0.8s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=200; total time=   2.2s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=100; total time=   0.8s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=100; total time=   0.8s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=100; total time=   0.8s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=100; total time=   0.8s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=200; total time=   1.6s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=200; total time=   1.6s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=200; total time=   1.6s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=200; total time=   1.6s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=100; total time=   0.4s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=100; total time=   0.4s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=100; total time=   0.4s
+[CV] END model__max_depth=None, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=200; total time=   1.6s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=100; total time=   0.4s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=100; total time=   0.4s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=200; total time=   0.8s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=200; total time=   0.8s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=200; total time=   0.9s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=200; total time=   0.9s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=100; total time=   0.4s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=200; total time=   0.8s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=100; total time=   0.4s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=100; total time=   0.4s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=100; total time=   0.4s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=100; total time=   0.4s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=200; total time=   0.8s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=200; total time=   0.8s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=200; total time=   0.8s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=200; total time=   0.8s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=100; total time=   0.3s
+[CV] END model__max_depth=None, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=200; total time=   0.8s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=100; total time=   0.3s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=100; total time=   0.2s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=100; total time=   0.3s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=100; total time=   0.3s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=200; total time=   0.5s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=200; total time=   0.5s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=200; total time=   0.5s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=200; total time=   0.5s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=100; total time=   0.2s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=200; total time=   0.5s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=100; total time=   0.2s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=100; total time=   0.2s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=100; total time=   0.2s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=100; total time=   0.2s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=200; total time=   0.5s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=200; total time=   0.5s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=200; total time=   0.4s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=200; total time=   0.4s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=100; total time=   0.2s
+[CV] END model__max_depth=10, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=200; total time=   0.4s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=100; total time=   0.2s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=100; total time=   0.2s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=100; total time=   0.2s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=100; total time=   0.2s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=200; total time=   0.4s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=200; total time=   0.4s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=200; total time=   0.4s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=200; total time=   0.4s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=100; total time=   0.2s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=200; total time=   0.4s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=100; total time=   0.2s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=100; total time=   0.2s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=100; total time=   0.2s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=100; total time=   0.2s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=200; total time=   0.4s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=200; total time=   0.4s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=200; total time=   0.4s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=200; total time=   0.4s
+[CV] END model__max_depth=10, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=200; total time=   0.4s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=100; total time=   0.6s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=100; total time=   0.6s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=100; total time=   0.6s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=100; total time=   0.6s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=100; total time=   0.6s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=200; total time=   1.1s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=200; total time=   1.1s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=200; total time=   1.1s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=200; total time=   1.1s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=100; total time=   0.5s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=2, model__n_estimators=200; total time=   1.1s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=100; total time=   0.5s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=100; total time=   0.5s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=100; total time=   0.5s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=100; total time=   0.5s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=200; total time=   0.9s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=200; total time=   0.9s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=200; total time=   0.9s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=200; total time=   0.9s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=100; total time=   0.3s
+[CV] END model__max_depth=20, model__min_samples_leaf=1, model__min_samples_split=5, model__n_estimators=200; total time=   0.9s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=100; total time=   0.3s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=100; total time=   0.3s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=100; total time=   0.3s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=100; total time=   0.3s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=200; total time=   0.6s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=200; total time=   0.6s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=200; total time=   0.6s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=200; total time=   0.7s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=100; total time=   0.3s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=2, model__n_estimators=200; total time=   0.6s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=100; total time=   0.3s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=100; total time=   0.3s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=100; total time=   0.3s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=100; total time=   0.3s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=200; total time=   0.6s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=200; total time=   0.7s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=200; total time=   0.6s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=200; total time=   0.6s
+[CV] END model__max_depth=20, model__min_samples_leaf=2, model__min_samples_split=5, model__n_estimators=200; total time=   0.6s
+
+[Вывод 2: display_data]
+--- text/markdown ---
+**Random Forest** · `{"max_depth": null, "min_samples_leaf": 1, "min_samples_split": 2, "n_estimators": 200}`
+--- text/plain ---
+<IPython.core.display.Markdown object>
+[Вывод 3: display_data]
+--- text/plain ---
+    rank_test_score  \
+1                 1
+3                 2
+2                 3
+0                 4
+5                 5
+6                 6
+7                 7
+4                 8
+16                9
+17               10
+
+                                                                                                                 params  \
+1   {'model__max_depth': None, 'model__min_samples_leaf': 1, 'model__min_samples_split': 2, 'model__n_estimators': 200}
+3   {'model__max_depth': None, 'model__min_samples_leaf': 1, 'model__min_samples_split': 5, 'model__n_estimators': 200}
+2   {'model__max_depth': None, 'model__min_samples_leaf': 1, 'model__min_samples_split': 5, 'model__n_estimators': 100}
+0   {'model__max_depth': None, 'model__min_samples_leaf': 1, 'model__min_samples_split': 2, 'model__n_estimators': 100}
+5   {'model__max_depth': None, 'model__min_samples_leaf': 2, 'model__min_samples_split': 2, 'model__n_estimators': 200}
+6   {'model__max_depth': None, 'model__min_samples_leaf': 2, 'model__min_samples_split': 5, 'model__n_estimators': 100}
+7   {'model__max_depth': None, 'model__min_samples_leaf': 2, 'model__min_samples_split': 5, 'model__n_estimators': 200}
+4   {'model__max_depth': None, 'model__min_samples_leaf': 2, 'model__min_samples_split': 2, 'model__n_estimators': 100}
+16    {'model__max_depth': 20, 'model__min_samples_leaf': 1, 'model__min_samples_split': 2, 'model__n_estimators': 100}
+17    {'model__max_depth': 20, 'model__min_samples_leaf': 1, 'model__min_samples_split': 2, 'model__n_estimators': 200}
+
+    mean_test_score  std_test_score  mean_train_score     gap  mean_fit_time
+1            0.7120          0.0180            0.9977  0.2857         2.1841
+3            0.7119          0.0209            0.9516  0.2397         1.5615
+2            0.7095          0.0220            0.9507  0.2412         0.7909
+0            0.7083          0.0204            0.9977  0.2894         1.1571
+5            0.6583          0.0124            0.8068  0.1485         0.8173
+6            0.6560          0.0137            0.7964  0.1404         0.3946
+7            0.6560          0.0140            0.7998  0.1438         0.7628
+4            0.6559          0.0146            0.8058  0.1499         0.4068
+16           0.6483          0.0205            0.8931  0.2448         0.5557
+17           0.6399          0.0218            0.8918  0.2519         1.0783
+[Вывод 4: stream]
+Fitting 5 folds for each of 24 candidates, totalling 120 fits
+[CV] END depth=4, iterations=500, l2_leaf_reg=3, learning_rate=0.03; total time=   1.8s
+[CV] END depth=4, iterations=500, l2_leaf_reg=3, learning_rate=0.03; total time=   1.8s
+[CV] END depth=4, iterations=500, l2_leaf_reg=3, learning_rate=0.03; total time=   1.9s
+[CV] END depth=4, iterations=500, l2_leaf_reg=3, learning_rate=0.03; total time=   2.0s
+[CV] END depth=4, iterations=500, l2_leaf_reg=3, learning_rate=0.03; total time=   1.8s
+[CV] END depth=4, iterations=500, l2_leaf_reg=3, learning_rate=0.1; total time=   1.7s
+[CV] END depth=4, iterations=500, l2_leaf_reg=3, learning_rate=0.1; total time=   1.8s
+[CV] END depth=4, iterations=500, l2_leaf_reg=3, learning_rate=0.1; total time=   1.8s
+[CV] END depth=4, iterations=500, l2_leaf_reg=3, learning_rate=0.1; total time=   1.8s
+[CV] END depth=4, iterations=500, l2_leaf_reg=3, learning_rate=0.1; total time=   1.8s
+[CV] END depth=4, iterations=500, l2_leaf_reg=5, learning_rate=0.03; total time=   1.8s
+[CV] END depth=4, iterations=500, l2_leaf_reg=5, learning_rate=0.03; total time=   1.7s
+[CV] END depth=4, iterations=500, l2_leaf_reg=5, learning_rate=0.03; total time=   1.7s
+[CV] END depth=4, iterations=500, l2_leaf_reg=5, learning_rate=0.03; total time=   1.8s
+[CV] END depth=4, iterations=500, l2_leaf_reg=5, learning_rate=0.03; total time=   1.8s
+[CV] END depth=4, iterations=500, l2_leaf_reg=5, learning_rate=0.1; total time=   1.9s
+[CV] END depth=4, iterations=500, l2_leaf_reg=5, learning_rate=0.1; total time=   1.9s
+[CV] END depth=4, iterations=500, l2_leaf_reg=5, learning_rate=0.1; total time=   1.8s
+[CV] END depth=4, iterations=500, l2_leaf_reg=5, learning_rate=0.1; total time=   1.9s
+[CV] END depth=4, iterations=500, l2_leaf_reg=5, learning_rate=0.1; total time=   1.9s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=3, learning_rate=0.03; total time=   3.8s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=3, learning_rate=0.03; total time=   3.6s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=3, learning_rate=0.03; total time=   3.6s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=3, learning_rate=0.03; total time=   3.7s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=3, learning_rate=0.03; total time=   3.6s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=3, learning_rate=0.1; total time=   3.7s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=3, learning_rate=0.1; total time=   3.9s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=3, learning_rate=0.1; total time=   3.8s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=3, learning_rate=0.1; total time=   3.8s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=3, learning_rate=0.1; total time=   3.7s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=5, learning_rate=0.03; total time=   3.5s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=5, learning_rate=0.03; total time=   3.6s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=5, learning_rate=0.03; total time=   3.6s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=5, learning_rate=0.03; total time=   3.5s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=5, learning_rate=0.03; total time=   3.6s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=5, learning_rate=0.1; total time=   3.7s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=5, learning_rate=0.1; total time=   3.6s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=5, learning_rate=0.1; total time=   3.6s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=5, learning_rate=0.1; total time=   3.7s
+[CV] END depth=4, iterations=1000, l2_leaf_reg=5, learning_rate=0.1; total time=   3.7s
+[CV] END depth=6, iterations=500, l2_leaf_reg=3, learning_rate=0.03; total time=   3.7s
+[CV] END depth=6, iterations=500, l2_leaf_reg=3, learning_rate=0.03; total time=   3.7s
+[CV] END depth=6, iterations=500, l2_leaf_reg=3, learning_rate=0.03; total time=   3.8s
+[CV] END depth=6, iterations=500, l2_leaf_reg=3, learning_rate=0.03; total time=   3.8s
+[CV] END depth=6, iterations=500, l2_leaf_reg=3, learning_rate=0.03; total time=   3.9s
+[CV] END depth=6, iterations=500, l2_leaf_reg=3, learning_rate=0.1; total time=   4.0s
+[CV] END depth=6, iterations=500, l2_leaf_reg=3, learning_rate=0.1; total time=   4.0s
+[CV] END depth=6, iterations=500, l2_leaf_reg=3, learning_rate=0.1; total time=   3.9s
+[CV] END depth=6, iterations=500, l2_leaf_reg=3, learning_rate=0.1; total time=   3.9s
+[CV] END depth=6, iterations=500, l2_leaf_reg=3, learning_rate=0.1; total time=   3.9s
+[CV] END depth=6, iterations=500, l2_leaf_reg=5, learning_rate=0.03; total time=   4.2s
+[CV] END depth=6, iterations=500, l2_leaf_reg=5, learning_rate=0.03; total time=   4.0s
+[CV] END depth=6, iterations=500, l2_leaf_reg=5, learning_rate=0.03; total time=   4.1s
+[CV] END depth=6, iterations=500, l2_leaf_reg=5, learning_rate=0.03; total time=   3.8s
+[CV] END depth=6, iterations=500, l2_leaf_reg=5, learning_rate=0.03; total time=   4.2s
+[CV] END depth=6, iterations=500, l2_leaf_reg=5, learning_rate=0.1; total time=   4.0s
+[CV] END depth=6, iterations=500, l2_leaf_reg=5, learning_rate=0.1; total time=   4.1s
+[CV] END depth=6, iterations=500, l2_leaf_reg=5, learning_rate=0.1; total time=   3.9s
+[CV] END depth=6, iterations=500, l2_leaf_reg=5, learning_rate=0.1; total time=   4.4s
+[CV] END depth=6, iterations=500, l2_leaf_reg=5, learning_rate=0.1; total time=   4.2s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=3, learning_rate=0.03; total time=   7.7s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=3, learning_rate=0.03; total time=   7.8s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=3, learning_rate=0.03; total time=   7.7s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=3, learning_rate=0.03; total time=   7.7s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=3, learning_rate=0.03; total time=   7.6s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=3, learning_rate=0.1; total time=   7.7s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=3, learning_rate=0.1; total time=   7.7s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=3, learning_rate=0.1; total time=   7.8s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=3, learning_rate=0.1; total time=   7.8s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=3, learning_rate=0.1; total time=   8.0s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=5, learning_rate=0.03; total time=   7.9s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=5, learning_rate=0.03; total time=   7.8s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=5, learning_rate=0.03; total time=   7.8s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=5, learning_rate=0.03; total time=   8.0s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=5, learning_rate=0.03; total time=   8.0s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=5, learning_rate=0.1; total time=   8.5s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=5, learning_rate=0.1; total time=   8.2s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=5, learning_rate=0.1; total time=   7.9s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=5, learning_rate=0.1; total time=   7.7s
+[CV] END depth=6, iterations=1000, l2_leaf_reg=5, learning_rate=0.1; total time=   7.8s
+[CV] END depth=8, iterations=500, l2_leaf_reg=3, learning_rate=0.03; total time=   6.1s
+[CV] END depth=8, iterations=500, l2_leaf_reg=3, learning_rate=0.03; total time=   6.0s
+[CV] END depth=8, iterations=500, l2_leaf_reg=3, learning_rate=0.03; total time=   6.6s
+[CV] END depth=8, iterations=500, l2_leaf_reg=3, learning_rate=0.03; total time=   6.9s
+[CV] END depth=8, iterations=500, l2_leaf_reg=3, learning_rate=0.03; total time=   6.5s
+[CV] END depth=8, iterations=500, l2_leaf_reg=3, learning_rate=0.1; total time=   6.5s
+[CV] END depth=8, iterations=500, l2_leaf_reg=3, learning_rate=0.1; total time=   6.5s
+[CV] END depth=8, iterations=500, l2_leaf_reg=3, learning_rate=0.1; total time=   7.3s
+[CV] END depth=8, iterations=500, l2_leaf_reg=3, learning_rate=0.1; total time=   6.8s
+[CV] END depth=8, iterations=500, l2_leaf_reg=3, learning_rate=0.1; total time=   6.7s
+[CV] END depth=8, iterations=500, l2_leaf_reg=5, learning_rate=0.03; total time=   6.6s
+[CV] END depth=8, iterations=500, l2_leaf_reg=5, learning_rate=0.03; total time=   6.6s
+[CV] END depth=8, iterations=500, l2_leaf_reg=5, learning_rate=0.03; total time=   8.0s
+[CV] END depth=8, iterations=500, l2_leaf_reg=5, learning_rate=0.03; total time=   9.3s
+[CV] END depth=8, iterations=500, l2_leaf_reg=5, learning_rate=0.03; total time=   7.0s
+[CV] END depth=8, iterations=500, l2_leaf_reg=5, learning_rate=0.1; total time=   7.4s
+[CV] END depth=8, iterations=500, l2_leaf_reg=5, learning_rate=0.1; total time=   6.5s
+[CV] END depth=8, iterations=500, l2_leaf_reg=5, learning_rate=0.1; total time=   6.6s
+[CV] END depth=8, iterations=500, l2_leaf_reg=5, learning_rate=0.1; total time=   6.7s
+[CV] END depth=8, iterations=500, l2_leaf_reg=5, learning_rate=0.1; total time=   7.1s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=3, learning_rate=0.03; total time=  13.1s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=3, learning_rate=0.03; total time=  13.8s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=3, learning_rate=0.03; total time=  13.1s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=3, learning_rate=0.03; total time=  13.6s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=3, learning_rate=0.03; total time=  13.5s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=3, learning_rate=0.1; total time=  12.7s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=3, learning_rate=0.1; total time=  12.6s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=3, learning_rate=0.1; total time=  13.8s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=3, learning_rate=0.1; total time=  13.3s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=3, learning_rate=0.1; total time=  13.5s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=5, learning_rate=0.03; total time=  13.7s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=5, learning_rate=0.03; total time=  13.4s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=5, learning_rate=0.03; total time=  13.3s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=5, learning_rate=0.03; total time=  13.5s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=5, learning_rate=0.03; total time=  13.0s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=5, learning_rate=0.1; total time=  13.3s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=5, learning_rate=0.1; total time=  12.7s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=5, learning_rate=0.1; total time=  12.7s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=5, learning_rate=0.1; total time=  14.1s
+[CV] END depth=8, iterations=1000, l2_leaf_reg=5, learning_rate=0.1; total time=  14.4s
+
+[Вывод 5: display_data]
+--- text/markdown ---
+**CatBoost** · `{"depth": 4, "iterations": 1000, "l2_leaf_reg": 3, "learning_rate": 0.1}`
+--- text/plain ---
+<IPython.core.display.Markdown object>
+[Вывод 6: display_data]
+--- text/plain ---
+    rank_test_score  \
+5                 1
+17                2
+20                3
+13                4
+15                5
+22                6
+7                 7
+23                8
+11                9
+21               10
+
+                                                                       params  \
+5    {'depth': 4, 'iterations': 1000, 'l2_leaf_reg': 3, 'learning_rate': 0.1}
+17    {'depth': 8, 'iterations': 500, 'l2_leaf_reg': 3, 'learning_rate': 0.1}
+20  {'depth': 8, 'iterations': 1000, 'l2_leaf_reg': 3, 'learning_rate': 0.03}
+13   {'depth': 6, 'iterations': 1000, 'l2_leaf_reg': 3, 'learning_rate': 0.1}
+15   {'depth': 6, 'iterations': 1000, 'l2_leaf_reg': 5, 'learning_rate': 0.1}
+22  {'depth': 8, 'iterations': 1000, 'l2_leaf_reg': 5, 'learning_rate': 0.03}
+7    {'depth': 4, 'iterations': 1000, 'l2_leaf_reg': 5, 'learning_rate': 0.1}
+23   {'depth': 8, 'iterations': 1000, 'l2_leaf_reg': 5, 'learning_rate': 0.1}
+11    {'depth': 6, 'iterations': 500, 'l2_leaf_reg': 5, 'learning_rate': 0.1}
+21   {'depth': 8, 'iterations': 1000, 'l2_leaf_reg': 3, 'learning_rate': 0.1}
+
+    mean_test_score  std_test_score  mean_train_score     gap  mean_fit_time
+5            0.7318          0.0157            0.8262  0.0944         3.7630
+17           0.7270          0.0208            0.8555  0.1285         6.7388
+20           0.7260          0.0139            0.8403  0.1143        13.4251
+13           0.7258          0.0143            0.8560  0.1302         7.7945
+15           0.7255          0.0201            0.8525  0.1270         8.0263
+22           0.7251          0.0177            0.8296  0.1044        13.3620
+7            0.7240          0.0154            0.8200  0.0960         3.6608
+23           0.7238          0.0169            0.8608  0.1370        13.4347
+11           0.7222          0.0157            0.8226  0.1004         4.1202
+21           0.7222          0.0172            0.8675  0.1453        13.1879
+[Вывод 7: display_data]
+--- text/plain ---
+           model  \
+0  Random Forest
+1       CatBoost
+
+                                                                                    params  \
+0  {"max_depth": null, "min_samples_leaf": 1, "min_samples_split": 2, "n_estimators": 200}
+1                 {"depth": 4, "iterations": 1000, "l2_leaf_reg": 3, "learning_rate": 0.1}
+
+    cv_f1  cv_std  train_f1     gap  search_seconds  refit_seconds  \
+0  0.7120  0.0180    0.9977  0.2857         44.9063         2.9987
+1  0.7318  0.0157    0.8262  0.0944        753.7226         4.6721
+
+   total_seconds
+0        47.9050
+1       758.3947
+
+========================================================================
+Ячейка 11
+Тип: markdown
+Номер выполнения: —
+## 5. Сравнение на validation
+
+Для настроенных моделей используем `best_estimator_`, обученный на полном train. Исходные результаты CV и validation берём из предыдущего классификационного эксперимента и сверяем с расчётами. Train F1-macro исходного леса берём из совпадающей точки сетки. Для исходного CatBoost получаем train F1-macro на тех же фолдах с автоматическим learning rate. Для Dummy считаем CV с той же схемой и сверяем validation с прежним baseline.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 12
+Тип: code
+Номер выполнения: 7
+previous_cv = pd.read_csv(reports / "popularity_classification_cv.csv").set_index("model")
+previous_val = pd.read_csv(reports / "popularity_classification_validation.csv").set_index("model")
+old_predictions = pd.read_csv(reports / "popularity_classification_predictions.csv").set_index("sku")
+assert old_predictions.index.is_unique and len(old_predictions) == len(y_val)
+old_predictions = old_predictions.loc[y_val.index]
+np.testing.assert_array_equal(old_predictions["actual_class"], y_val)
+
+rf_results = all_results["rf"]
+rf_original = rf_results.loc[
+    rf_results["param_model__n_estimators"].eq(100)
+    & rf_results["param_model__max_depth"].isna()
+    & rf_results["param_model__min_samples_split"].eq(2)
+    & rf_results["param_model__min_samples_leaf"].eq(1)
+]
+assert len(rf_original) == 1
+rf_original = rf_original.iloc[0]
+
+cat_original = cross_validate(
+    models["catboost"], X_train_cat, y_train, cv=cv, scoring="f1_macro",
+    return_train_score=True, error_score="raise", n_jobs=1, params=fit_params["catboost"],
+)
+original_train = {"rf": rf_original["mean_train_score"], "catboost": cat_original["train_score"].mean()}
+original_cv = {
+    "rf": (rf_original["mean_test_score"], rf_original["std_test_score"]),
+    "catboost": (cat_original["test_score"].mean(), cat_original["test_score"].std()),
+}
+for key, (mean, std) in original_cv.items():
+    saved = previous_cv.loc[previous_names[key], ["f1_macro_mean", "f1_macro_std"]]
+    np.testing.assert_allclose([mean, std], saved, rtol=0, atol=1e-10)
+
+dummy = DummyClassifier(strategy="most_frequent")
+dummy_cv = cross_validate(dummy, X_train, y_train, cv=cv, scoring="f1_macro",
+                          return_train_score=True, error_score="raise")
+dummy_prediction = dummy.fit(X_train, y_train).predict(X_val)
+dummy_metrics = evaluate(y_val, dummy_prediction)
+saved_dummy = pd.read_csv(reports / "baseline_classification.csv").set_index("strategy")
+np.testing.assert_allclose(list(dummy_metrics.values()), saved_dummy.loc["most_frequent", list(dummy_metrics)])
+validation_rows = [{
+    "model": "DummyClassifier (most_frequent)", "family": "DummyClassifier", "version": "baseline",
+    "cv_f1": dummy_cv["test_score"].mean(), "cv_std": dummy_cv["test_score"].std(),
+    "train_f1": dummy_cv["train_score"].mean(), **dummy_metrics,
+}]
+prediction_tables = []
+class_rows = []
+for key, search in searches.items():
+    saved_name = previous_names[key]
+    original_prediction = old_predictions[f"{saved_name}_predicted_class"].to_numpy()
+    original_metrics = evaluate(y_val, original_prediction)
+    np.testing.assert_allclose(list(original_metrics.values()), previous_val.loc[saved_name, list(original_metrics)])
+
+    tuned_prediction, probabilities = checked_predictions(search.best_estimator_, val_inputs[key])
+    predictions = y_val.rename("actual_class").reset_index()
+    predictions["model"] = labels[key]
+    predictions["predicted_class"] = tuned_prediction
+    predictions[[f"proba_{c}" for c in classes]] = probabilities
+    predictions["class_distance"] = (predictions["actual_class"] - predictions["predicted_class"]).abs()
+    prediction_tables.append(predictions)
+
+    winner = all_results[key].loc[search.best_index_]
+    for version, prediction, cv_f1, cv_std, train_f1 in [
+        ("исходный", original_prediction, *original_cv[key], original_train[key]),
+        ("настроенный", tuned_prediction, winner["mean_test_score"], winner["std_test_score"],
+         winner["mean_train_score"]),
+    ]:
+        name = f"{labels[key]} · {version}"
+        validation_rows.append({
+            "model": name, "family": labels[key], "version": version,
+            "cv_f1": cv_f1, "cv_std": cv_std, "train_f1": train_f1, **evaluate(y_val, prediction),
+        })
+        report = classification_report(y_val, prediction, labels=classes, zero_division=0, output_dict=True)
+        for c in classes:
+            row = report[str(c)]
+            class_rows.append({
+                "model": name, "family": labels[key], "version": version, "class": c,
+                "precision": row["precision"], "recall": row["recall"],
+                "f1_score": row["f1-score"], "support": int(row["support"]),
+            })
+        if version == "настроенный":
+            display(Markdown(f"**{name}**"))
+            display(pd.DataFrame(class_rows).tail(len(classes)).set_index("class")[
+                ["precision", "recall", "f1_score", "support"]
+            ].round(4))
+
+comparison = pd.DataFrame(validation_rows).rename(columns={"f1_macro": "validation_f1"})
+comparison["gap"] = comparison["train_f1"] - comparison["cv_f1"]
+comparison["validation_minus_cv"] = comparison["validation_f1"] - comparison["cv_f1"]
+model_comparison = comparison.loc[comparison["version"].ne("baseline")].copy()
+before = model_comparison.loc[model_comparison["version"].eq("исходный")].set_index("family")
+after = model_comparison.loc[model_comparison["version"].eq("настроенный")].set_index("family")
+changes = after[["cv_f1", "validation_f1", "gap"]] - before[["cv_f1", "validation_f1", "gap"]]
+changes = changes.add_suffix("_delta")
+for metric in ("cv_f1", "validation_f1"):
+    changes[f"{metric}_relative_pct"] = 100 * changes[f"{metric}_delta"] / before[metric].replace(0, np.nan)
+
+validation_table = comparison.join(changes, on="family")
+validation_table.loc[validation_table["version"].ne("настроенный"), changes.columns] = np.nan
+per_class = pd.DataFrame(class_rows)
+tuned_predictions = pd.concat(prediction_tables, ignore_index=True)
+assert len(tuned_predictions) == 2 * len(y_val)
+assert not tuned_predictions.duplicated(["model", "sku"]).any()
+save_csv(validation_table, "validation")
+save_csv(per_class, "per_class")
+save_csv(tuned_predictions, "predictions")
+display(comparison.round(4))
+display(changes.round(4))
+--- Сохранённые выводы ---
+[Вывод 1: display_data]
+--- text/markdown ---
+**Random Forest · настроенный**
+--- text/plain ---
+<IPython.core.display.Markdown object>
+[Вывод 2: display_data]
+--- text/plain ---
+       precision  recall  f1_score  support
+class
+0         0.6037  0.5657    0.5841      175
+1         0.5805  0.5777    0.5791      206
+2         0.7653  0.8379    0.8000      253
+3         0.9018  0.8145    0.8559      124
+[Вывод 3: display_data]
+--- text/markdown ---
+**CatBoost · настроенный**
+--- text/plain ---
+<IPython.core.display.Markdown object>
+[Вывод 4: display_data]
+--- text/plain ---
+       precision  recall  f1_score  support
+class
+0         0.6310  0.6057    0.6181      175
+1         0.5980  0.5777    0.5877      206
+2         0.7807  0.8300    0.8046      253
+3         0.8689  0.8548    0.8618      124
+[Вывод 5: display_data]
+--- text/plain ---
+                             model           family      version   cv_f1  \
+0  DummyClassifier (most_frequent)  DummyClassifier     baseline  0.1250
+1         Random Forest · исходный    Random Forest     исходный  0.7083
+2      Random Forest · настроенный    Random Forest  настроенный  0.7120
+3              CatBoost · исходный         CatBoost     исходный  0.7259
+4           CatBoost · настроенный         CatBoost  настроенный  0.7318
+
+   cv_std  train_f1  validation_f1  accuracy  precision_macro  recall_macro  \
+0  0.0001    0.1250         0.1251    0.3338           0.0834        0.2500
+1  0.0204    0.9977         0.7060    0.7018           0.7117        0.7020
+2  0.0180    0.9977         0.7048    0.7005           0.7128        0.6990
+3  0.0122    0.8524         0.7263    0.7256           0.7268        0.7260
+4  0.0157    0.8262         0.7180    0.7137           0.7196        0.7171
+
+      gap  validation_minus_cv
+0  0.0000               0.0001
+1  0.2894              -0.0023
+2  0.2857              -0.0072
+3  0.1265               0.0004
+4  0.0944              -0.0138
+[Вывод 6: display_data]
+--- text/plain ---
+               cv_f1_delta  validation_f1_delta  gap_delta  \
+family
+Random Forest       0.0037              -0.0013    -0.0037
+CatBoost            0.0059              -0.0082    -0.0321
+
+               cv_f1_relative_pct  validation_f1_relative_pct
+family
+Random Forest              0.5197                     -0.1813
+CatBoost                   0.8194                     -1.1358
+
+========================================================================
+Ячейка 13
+Тип: markdown
+Номер выполнения: —
+## 6. Анализ ошибок
+
+Строки матрицы соответствуют фактическим классам, столбцы — предсказанным. Считаем ошибки на один, два и три класса отдельно. Доля прогнозов с расстоянием не более одного включает правильные прогнозы. При равной максимальной частоте показываем все направления ошибки.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 14
+Тип: code
+Номер выполнения: 8
+distance = np.abs(np.subtract.outer(classes, classes))
+matrices = {}
+error_rows = []
+for key, label in labels.items():
+    tuned = tuned_predictions.loc[tuned_predictions["model"].eq(label)].set_index("sku").loc[y_val.index]
+    original = old_predictions[f"{previous_names[key]}_predicted_class"]
+    for version, prediction in [("исходный", original), ("настроенный", tuned["predicted_class"])]:
+        name = f"{label} · {version}"
+        matrix = confusion_matrix(y_val, prediction, labels=classes)
+        matrices[name] = matrix
+        assert matrix.sum() == len(y_val)
+        counts_by_distance = [int(matrix[distance == d].sum()) for d in range(4)]
+        off_diagonal = matrix.copy()
+        np.fill_diagonal(off_diagonal, 0)
+        max_count = int(off_diagonal.max())
+        directions = np.argwhere((off_diagonal == max_count) & (off_diagonal > 0))
+        correct, adjacent, two, three = counts_by_distance
+        wrong = adjacent + two + three
+        error_rows.append({
+            "model": name, "family": label, "version": version,
+            "correct": correct, "errors": wrong, "distance_1": adjacent,
+            "distance_2": two, "distance_3": three,
+            "within_one_share": (correct + adjacent) / len(y_val),
+            "adjacent_share_among_errors": adjacent / wrong if wrong else np.nan,
+            "most_frequent_direction": ", ".join(f"{classes[i]}→{classes[j]}" for i, j in directions),
+            "count_per_most_frequent_direction": max_count,
+        })
+errors = pd.DataFrame(error_rows)
+save_csv(errors, "errors")
+display(errors.round(4))
+--- Сохранённые выводы ---
+[Вывод 1: display_data]
+--- text/plain ---
+                         model         family      version  correct  errors  \
+0     Random Forest · исходный  Random Forest     исходный      532     226
+1  Random Forest · настроенный  Random Forest  настроенный      531     227
+2          CatBoost · исходный       CatBoost     исходный      550     208
+3       CatBoost · настроенный       CatBoost  настроенный      541     217
+
+   distance_1  distance_2  distance_3  within_one_share  \
+0         171          49           6            0.9274
+1         171          50           6            0.9261
+2         155          41          12            0.9301
+3         165          44           8            0.9314
+
+   adjacent_share_among_errors most_frequent_direction  \
+0                       0.7566                     0→1
+1                       0.7533                     0→1
+2                       0.7452                     0→1
+3                       0.7604                     0→1
+
+   count_per_most_frequent_direction
+0                                 51
+1                                 51
+2                                 49
+3                                 50
+
+========================================================================
+Ячейка 15
+Тип: markdown
+Номер выполнения: —
+## 7. Графики
+
+Для каждого среза сетки фиксируем остальные параметры на значениях победителя. Для леса `None` означает отсутствие ограничения глубины. Графики используют результаты поиска и прогнозы validation. Все рисунки сохраняем в PNG с dpi=200.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 16
+Тип: code
+Номер выполнения: 9
+def plot_comparison(columns, title, filename):
+    fig, ax = plt.subplots(figsize=(10, 4))
+    model_comparison.set_index("model")[list(columns)].rename(columns=columns).plot.barh(ax=ax)
+    ax.invert_yaxis()
+    ax.set(title=title, xlabel="F1-macro", ylabel="", xlim=(0, 1))
+    save_and_show(fig, filename)
+
+plot_comparison({"cv_f1": "CV", "validation_f1": "Validation"},
+                "F1-macro до и после настройки", "01_cv_validation.png")
+plot_comparison({"train_f1": "Train", "cv_f1": "CV"},
+                "F1-macro на train и CV", "02_train_cv.png")
+
+def grid_slice(key, varied):
+    frame = all_results[key].copy()
+    param_columns = {
+        f"param_{prefixes[key]}{param}": param for param in short_grids[key]
+    }
+    frame = frame.rename(columns=param_columns)
+    fixed = {param: value for param, value in winning_params[key].items() if param not in varied}
+    for param, value in fixed.items():
+        mask = frame[param].isna() if value is None else frame[param].eq(value)
+        frame = frame.loc[mask]
+    if "max_depth" in varied:
+        frame["max_depth"] = frame["max_depth"].map(
+            lambda value: "None" if pd.isna(value) else str(int(value))
+        )
+    return frame, ", ".join(f"{param}={value}" for param, value in fixed.items())
+
+for key, row_param, column_param, filename in [
+    ("rf", "n_estimators", "max_depth", "03_rf_heatmap.png"),
+    ("catboost", "depth", "learning_rate", "04_catboost_heatmap.png"),
+]:
+    block, fixed = grid_slice(key, [row_param, column_param])
+    heatmap = block.pivot(index=row_param, columns=column_param, values="mean_test_score")
+    if key == "rf":
+        heatmap = heatmap.reindex(columns=["10", "20", "None"])
+    fig, ax = plt.subplots(figsize=(7, 4))
+    sns.heatmap(heatmap, annot=True, fmt=".4f", cmap="Blues", ax=ax,
+                cbar_kws={"label": "CV F1-macro"})
+    ax.set_title(f"{labels[key]} · CV F1-macro\n{fixed}")
+    save_and_show(fig, filename)
+
+fig, axes = plt.subplots(1, 2, figsize=(13, 4), layout="constrained")
+for ax, (key, depth_param, order) in zip(axes, [
+    ("rf", "max_depth", ["10", "20", "None"]), ("catboost", "depth", [4, 6, 8]),
+]):
+    block, fixed = grid_slice(key, [depth_param])
+    block = block.set_index(depth_param).reindex(order)
+    for column, name in [("mean_train_score", "Train"), ("mean_test_score", "CV")]:
+        ax.plot(np.arange(len(order)), block[column], marker="o", label=name)
+    ax.set_xticks(np.arange(len(order)), order)
+    ax.set(title=f"{labels[key]}\n{fixed}", xlabel=depth_param, ylabel="F1-macro")
+    ax.legend()
+save_and_show(fig, "05_depth_train_cv.png")
+--- Сохранённые выводы ---
+[Вывод 1: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<Figure size 1000x400 with 1 Axes>
+[Вывод 2: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<Figure size 1000x400 with 1 Axes>
+[Вывод 3: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<Figure size 700x400 with 2 Axes>
+[Вывод 4: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<Figure size 700x400 with 2 Axes>
+[Вывод 5: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<Figure size 1300x400 with 2 Axes>
+
+========================================================================
+Ячейка 17
+Тип: code
+Номер выполнения: 10
+for normalized, filename in [
+    (False, "06_confusion_counts.png"), (True, "07_confusion_normalized.png"),
+]:
+    fig, axes = plt.subplots(2, 2, figsize=(10, 8), layout="constrained")
+    vmax = 1 if normalized else max(matrix.max() for matrix in matrices.values())
+    for ax, (name, matrix) in zip(axes.flat, matrices.items()):
+        values = matrix / matrix.sum(axis=1, keepdims=True) if normalized else matrix
+        sns.heatmap(values, annot=True, fmt=".2f" if normalized else "d", cmap="Blues",
+                    vmin=0, vmax=vmax, xticklabels=classes, yticklabels=classes, ax=ax, cbar=False)
+        ax.set(title=name, xlabel="Предсказанный класс", ylabel="Фактический класс")
+    fig.colorbar(axes.flat[0].collections[0], ax=axes.ravel().tolist(),
+                 label="Доля" if normalized else "Карточки")
+    fig.suptitle("Матрицы ошибок · " + ("доли по фактическим классам" if normalized else "число карточек"))
+    save_and_show(fig, filename)
+
+fig, ax = plt.subplots(figsize=(10, 5))
+sns.barplot(data=per_class, x="class", y="f1_score", hue="model", errorbar=None, ax=ax)
+ax.set(title="F1 по классам на validation", xlabel="Класс", ylabel="F1", ylim=(0, 1))
+ax.legend(title="Модель")
+save_and_show(fig, "08_per_class_f1.png")
+
+error_distances = errors.melt(id_vars="model", value_vars=["distance_1", "distance_2", "distance_3"],
+                              var_name="distance", value_name="count")
+error_distances["distance"] = error_distances["distance"].str.removeprefix("distance_").astype(int)
+fig, ax = plt.subplots(figsize=(10, 5))
+sns.barplot(data=error_distances, x="distance", y="count", hue="model", errorbar=None, ax=ax)
+ax.set(title="Ошибки на validation по расстоянию между классами",
+       xlabel="Разница между фактическим и предсказанным классами", ylabel="Число ошибок")
+ax.legend(title="Модель")
+save_and_show(fig, "09_error_distances.png")
+--- Сохранённые выводы ---
+[Вывод 1: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<Figure size 1000x800 with 5 Axes>
+[Вывод 2: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<Figure size 1000x800 with 5 Axes>
+[Вывод 3: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<Figure size 1000x500 with 1 Axes>
+[Вывод 4: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<Figure size 1000x500 with 1 Axes>
+
+========================================================================
+Ячейка 18
+Тип: markdown
+Номер выполнения: —
+## 8. Выводы по результатам запуска
+
+Сравниваем наблюдаемые оценки. Кандидата для итоговой оценки выбираем по CV F1-macro. Для сетки глубины леса считаем `None` вариантом без ограничения, то есть верхним краем. Для параметров с двумя значениями любое выбранное значение лежит на краю сетки.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 19
+Тип: code
+Номер выполнения: 11
+def direction(delta, positive, negative):
+    if np.isclose(delta, 0, atol=1e-12, rtol=0):
+        return "без изменений"
+    return positive if delta > 0 else negative
+
+lines = []
+for key, family in labels.items():
+    delta = changes.loc[family]
+    params = winning_params[key]
+    boundaries = []
+    for param, values in short_grids[key].items():
+        ordered = sorted(values, key=lambda value: np.inf if value is None else value)
+        if params[param] in [ordered[0], ordered[-1]]:
+            boundaries.append(f"{param}={params[param]}")
+    f1_by_class = per_class.loc[per_class["family"].eq(family)].pivot(
+        index="class", columns="version", values="f1_score",
+    )
+    by_class_delta = f1_by_class["настроенный"] - f1_by_class["исходный"]
+    by_class_text = ", ".join(f"{c}: {value:+.4f}" for c, value in by_class_delta.items())
+    family_errors = errors.loc[errors["family"].eq(family)].set_index("version")
+    far = family_errors["distance_2"] + family_errors["distance_3"]
+    far_delta = far["настроенный"] - far["исходный"]
+    lines.append(
+        f"- **{family}.** CV F1-macro {direction(delta.cv_f1_delta, 'выросла', 'снизилась')} "
+        f"({delta.cv_f1_delta:+.4f}), на validation "
+        f"{direction(delta.validation_f1_delta, 'выросла', 'снизилась')} "
+        f"({delta.validation_f1_delta:+.4f}). Лучшие параметры в сетке — `{json.dumps(params)}`. "
+        f"Значения на границе сетки — {', '.join(boundaries) or 'нет'}. "
+        f"Разрыв train − CV {direction(delta.gap_delta, 'вырос', 'снизился')} "
+        f"с {before.loc[family, 'gap']:.4f} до {after.loc[family, 'gap']:.4f}. "
+        f"Изменение F1 по классам — {by_class_text}. Число ошибок на два или три класса "
+        f"{direction(far_delta, 'выросло', 'снизилось')} "
+        f"({far['исходный']} → {far['настроенный']})."
+    )
+
+for metric, label in [("cv_f1", "CV"), ("validation_f1", "validation")]:
+    margin = after.loc["CatBoost", metric] - after.loc["Random Forest", metric]
+    result = direction(margin, "CatBoost сохранил лидерство", "Random Forest вышел вперёд")
+    if result == "без изменений":
+        result = "у моделей одинаковая F1-macro"
+    lines.append(f"- **{label}.** Среди настроенных моделей {result}. "
+                 f"Разность F1-macro CatBoost − Random Forest — {margin:+.4f}.")
+
+candidates = model_comparison.loc[np.isclose(
+    model_comparison["cv_f1"], model_comparison["cv_f1"].max(), atol=1e-12, rtol=0,
+)]
+candidate_names = ", ".join(candidates["model"])
+lines.append(f"- **Кандидат по CV F1-macro.** {candidate_names} ({candidates['cv_f1'].max():.4f}).")
+def leaders(metric):
+    scores = model_comparison[metric]
+    return set(model_comparison.loc[np.isclose(scores, scores.max(), atol=1e-12, rtol=0), "model"])
+
+cv_leaders = ", ".join(sorted(leaders("cv_f1")))
+val_leaders = ", ".join(sorted(leaders("validation_f1")))
+agreement = "совпадают" if leaders("cv_f1") == leaders("validation_f1") else "различаются"
+differences = ", ".join(f"{row.model} {row.validation_minus_cv:+.4f}" for row in model_comparison.itertuples())
+lines.append(f"- Лидеры CV и validation {agreement}. CV — {cv_leaders}. Validation — {val_leaders}. "
+             f"Разность validation − CV для каждой модели — {differences}.")
+display(Markdown("\n".join(lines)))
+--- Сохранённые выводы ---
+[Вывод 1: display_data]
+--- text/markdown ---
+- **Random Forest.** CV F1-macro выросла (+0.0037), на validation снизилась (-0.0013). Лучшие параметры в сетке — `{"max_depth": null, "min_samples_leaf": 1, "min_samples_split": 2, "n_estimators": 200}`. Значения на границе сетки — n_estimators=200, max_depth=None, min_samples_split=2, min_samples_leaf=1. Разрыв train − CV снизился с 0.2894 до 0.2857. Изменение F1 по классам — 0: +0.0025, 1: -0.0097, 2: +0.0045, 3: -0.0024. Число ошибок на два или три класса выросло (55 → 56).
+- **CatBoost.** CV F1-macro выросла (+0.0059), на validation снизилась (-0.0082). Лучшие параметры в сетке — `{"depth": 4, "iterations": 1000, "l2_leaf_reg": 3, "learning_rate": 0.1}`. Значения на границе сетки — iterations=1000, depth=4, learning_rate=0.1, l2_leaf_reg=3. Разрыв train − CV снизился с 0.1265 до 0.0944. Изменение F1 по классам — 0: +0.0014, 1: -0.0133, 2: -0.0326, 3: +0.0116. Число ошибок на два или три класса снизилось (53 → 52).
+- **CV.** Среди настроенных моделей CatBoost сохранил лидерство. Разность F1-macro CatBoost − Random Forest — +0.0198.
+- **validation.** Среди настроенных моделей CatBoost сохранил лидерство. Разность F1-macro CatBoost − Random Forest — +0.0133.
+- **Кандидат по CV F1-macro.** CatBoost · настроенный (0.7318).
+- Лидеры CV и validation различаются. CV — CatBoost · настроенный. Validation — CatBoost · исходный. Разность validation − CV для каждой модели — Random Forest · исходный -0.0023, Random Forest · настроенный -0.0072, CatBoost · исходный +0.0004, CatBoost · настроенный -0.0138.
+--- text/plain ---
+<IPython.core.display.Markdown object>

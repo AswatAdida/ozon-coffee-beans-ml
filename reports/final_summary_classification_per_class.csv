@@ -1,0 +1,5 @@
+configuration_id,algorithm,class,precision,recall,f1_score,support,source
+catboost_tuned,CatBoost,0,0.7305389221556886,0.6931818181818182,0.7113702623906706,176,reports/popularity_classification_final_per_class.csv
+catboost_tuned,CatBoost,1,0.6919191919191919,0.6650485436893204,0.6782178217821783,206,reports/popularity_classification_final_per_class.csv
+catboost_tuned,CatBoost,2,0.8084291187739464,0.83399209486166,0.8210116731517509,253,reports/popularity_classification_final_per_class.csv
+catboost_tuned,CatBoost,3,0.8181818181818182,0.8780487804878049,0.8470588235294118,123,reports/popularity_classification_final_per_class.csv

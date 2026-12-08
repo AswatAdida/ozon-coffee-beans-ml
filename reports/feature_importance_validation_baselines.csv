@@ -1,0 +1,3 @@
+task,metric,validation_score,n_train,n_validation,n_repeats,random_state,elapsed_seconds
+regression,"MAPE, %",13.148620411082495,3537,758,20,42,18.653324721999525
+classification,F1-macro,0.7180291104431324,3537,758,20,42,5.491972944997542

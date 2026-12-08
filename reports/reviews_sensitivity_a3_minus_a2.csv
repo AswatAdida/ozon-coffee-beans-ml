@@ -1,0 +1,6 @@
+metric,A3_minus_A2
+test_f1_macro,-0.012267686345995288
+test_accuracy,-0.012064343163538882
+test_precision_macro,-0.012644238756108317
+test_recall_macro,-0.012139880671035108
+test_roc_auc_ovr_macro,-0.003304064463942824

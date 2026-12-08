@@ -1,0 +1,11 @@
+configuration_id,configuration_name,metric,A,B,delta_B_minus_A,relative_change_pct
+dummy,DummyClassifier · most_frequent,test_f1_macro,0.1251236399604352,0.1251236399604352,0.0,0.0
+dummy,DummyClassifier · most_frequent,test_accuracy,0.3337730870712401,0.3337730870712401,0.0,0.0
+dummy,DummyClassifier · most_frequent,test_precision_macro,0.08344327176781002,0.08344327176781002,0.0,0.0
+dummy,DummyClassifier · most_frequent,test_recall_macro,0.25,0.25,0.0,0.0
+dummy,DummyClassifier · most_frequent,test_roc_auc_ovr_macro,0.5,0.5,0.0,0.0
+catboost_tuned,CatBoost · настройка,test_f1_macro,0.7644146452135029,0.7504011167924945,-0.014013528421008337,-1.8332365174785896
+catboost_tuned,CatBoost · настройка,test_accuracy,0.762532981530343,0.7453825857519789,-0.01715039577836408,-2.249134948096881
+catboost_tuned,CatBoost · настройка,test_precision_macro,0.7622672627576613,0.7473970067287081,-0.0148702560289532,-1.9507929509076563
+catboost_tuned,CatBoost · настройка,test_recall_macro,0.7675678093051509,0.7546290213624056,-0.012938787942745278,-1.6856866306650167
+catboost_tuned,CatBoost · настройка,test_roc_auc_ovr_macro,0.9356589737754997,0.9190981796079954,-0.016560794167504223,-1.7699604911263096

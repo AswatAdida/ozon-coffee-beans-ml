@@ -1,0 +1,456 @@
+Источник: notebooks/03_10_tree_and_bagging_analysis.ipynb
+
+========================================================================
+Ячейка 1
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+# 3.10. Random Forest, bagging и bias–variance
+
+Исследуем три параметра случайного леса по одному. Остальные параметры берём из предыдущего подбора. Для регрессии сравниваем MAPE в процентах, для классификации — F1-macro. Дополнительные эксперименты используют train и validation эксперимента A. Назначения SKU и ранее выбранная итоговая модель сохраняются.
+
+## 1. Данные и фиксированные конфигурации
+
+В регрессии используем 14 признаков и цель log1p(price). Перед оценкой применяем expm1 и отсечение снизу нулём. В классификации используем 15 признаков и четыре класса популярности. Прежняя древесная предобработка обучается внутри каждого фолда.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 2
+Тип: code
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+from pathlib import Path
+import json
+import sys
+from time import perf_counter
+
+from IPython.display import display
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.metrics import f1_score, mean_absolute_percentage_error
+from sklearn.model_selection import KFold, StratifiedKFold
+from sklearn.pipeline import Pipeline
+from sklearn.tree import DecisionTreeRegressor
+
+root = Path.cwd()
+if root.name == "notebooks":
+    root = root.parent
+assert Path(sys.prefix).resolve() == (root / ".venv").resolve(), "Требуется проектное .venv"
+sys.path.insert(0, str(root))
+from src.preprocessing import make_tree_preprocessor, popularity_features, price_features
+
+reports = root / "reports"
+figures = reports / "figures" / "bagging_analysis"
+seed = 42
+
+split = pd.read_csv(root / "data/splits/random_split.csv")
+split = split.loc[split["split"].isin(["train", "validation"])]
+assert split["sku"].is_unique
+source_path = root / "data/processed/coffee_beans_eda.csv"
+columns = ["sku", *popularity_features, "popularity_class"]
+data = pd.concat([
+    chunk.loc[chunk["sku"].isin(split["sku"])]
+    for chunk in pd.read_csv(source_path, usecols=columns, chunksize=1000)
+]).set_index("sku")
+assert data.index.is_unique
+
+train = data.loc[split.loc[split["split"].eq("train"), "sku"]]
+validation = data.loc[split.loc[split["split"].eq("validation"), "sku"]]
+assert (len(train), len(validation)) == (3537, 758)
+assert all(np.isfinite(part["price"]).all() and part["price"].gt(0).all()
+           for part in (train, validation))
+
+reg_best = pd.read_csv(reports / "price_regression_tuning_best_params.csv").set_index("variant")
+cls_best = pd.read_csv(reports / "popularity_classification_tuning_best_params.csv").set_index("model")
+tuned = {
+    "price": json.loads(reg_best.loc["rf_log", "params"]),
+    "popularity": json.loads(cls_best.loc["Random Forest", "params"]),
+}
+fixed = {
+    "price": dict(**tuned["price"], max_features=1.0, max_samples=None,
+                  bootstrap=True, random_state=seed, n_jobs=1),
+    "popularity": dict(**tuned["popularity"], max_features="sqrt", max_samples=None,
+                       bootstrap=True, random_state=seed, n_jobs=1),
+}
+features = {"price": price_features, "popularity": popularity_features}
+targets = {"price": "price", "popularity": "popularity_class"}
+forest_types = {"price": RandomForestRegressor, "popularity": RandomForestClassifier}
+metric_names = {"price": "MAPE, %", "popularity": "F1-macro"}
+task_names = {"price": "Регрессия", "popularity": "Классификация"}
+classes = [0, 1, 2, 3]
+
+folds = {
+    "price": list(KFold(n_splits=5, shuffle=True, random_state=seed).split(train)),
+    "popularity": list(StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
+                       .split(train, train["popularity_class"])),
+}
+display(pd.DataFrame(fixed).T)
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 3
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 2. План однофакторных экспериментов и расчёт CV
+
+Меняем только один параметр за раз. Для контрольной точки bootstrap задаём max_samples=1.0. Это соответствует max_samples=None: в обоих случаях размер bootstrap-выборки равен числу карточек обучающей части. Совпадающие конфигурации считаем один раз и используем для нескольких графиков. CV — среднее пяти оценок на отложенных фолдах, train — среднее оценок на соответствующих обучающих частях. Стандартное отклонение CV считаем с ddof=0.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 4
+Тип: code
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+tree_counts = [1, 5, 10, 25, 50, 100, 200, 300]
+feature_fractions = [0.1, 0.3, 0.5, 0.7, 1.0]
+sample_fractions = [0.3, 0.5, 0.7, 1.0]
+sweeps = {
+    "n_estimators": {task: tree_counts for task in fixed},
+    "max_features": {"price": feature_fractions, "popularity": [*feature_fractions, "sqrt"]},
+    "max_samples": {task: sample_fractions for task in fixed},
+}
+
+def model_target(task, actual):
+    return np.log1p(actual) if task == "price" else actual
+
+def score(task, actual, prediction):
+    if task == "price":
+        return 100 * mean_absolute_percentage_error(actual, np.expm1(prediction).clip(min=0))
+    return f1_score(actual, prediction, labels=classes, average="macro", zero_division=0)
+
+def forest_pipeline(task, parameters, *, oob=False):
+    return Pipeline([
+        ("preprocessing", make_tree_preprocessor(task)),
+        ("model", forest_types[task](**parameters, oob_score=oob)),
+    ])
+
+def cv_scores(task, parameters):
+    X, y = train[features[task]], train[targets[task]]
+    train_scores, cv_values = [], []
+    start = perf_counter()
+    for fit_idx, cv_idx in folds[task]:
+        fit_X, fit_y = X.iloc[fit_idx], y.iloc[fit_idx]
+        model = forest_pipeline(task, parameters)
+        model.fit(fit_X, model_target(task, fit_y))
+        train_scores.append(score(task, fit_y, model.predict(fit_X)))
+        cv_values.append(score(task, y.iloc[cv_idx], model.predict(X.iloc[cv_idx])))
+    return {
+        "train_mean": np.mean(train_scores),
+        "cv_mean": np.mean(cv_values),
+        "cv_std": np.std(cv_values, ddof=0),
+        "seconds": perf_counter() - start,
+    }
+
+cache, curve_rows = {}, []
+for parameter, tasks in sweeps.items():
+    for task, values in tasks.items():
+        for value in values:
+            parameters = {**fixed[task], "max_samples": 1.0, parameter: value}
+            key = (task, *parameters.values())
+            if key not in cache:
+                cache[key] = cv_scores(task, parameters)
+            curve_rows.append({
+                "task": task, "parameter": parameter, "value": str(value),
+                "metric": metric_names[task], **cache[key],
+            })
+curves = pd.DataFrame(curve_rows)
+assert len(curves) == sum(len(values) for tasks in sweeps.values() for values in tasks.values())
+print(f"Уникальных конфигураций CV: {len(cache)}. Обучений: {5 * len(cache)}.")
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 5
+Тип: code
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+figures.mkdir(parents=True, exist_ok=True)
+
+def plot_sweep(parameter):
+    fig, axes = plt.subplots(1, 2, figsize=(10, 3.8), layout="constrained")
+    for ax, task in zip(axes, fixed):
+        rows = curves.loc[curves["task"].eq(task) & curves["parameter"].eq(parameter)]
+        values = rows["value"].astype(int) if parameter == "n_estimators" else rows["value"]
+        ax.plot(values, rows["train_mean"], "o-", label="Train")
+        ax.errorbar(values, rows["cv_mean"], yerr=rows["cv_std"], fmt="o-",
+                    capsize=3, label="CV, среднее ± SD")
+        ax.set(title=task_names[task], xlabel=parameter, ylabel=metric_names[task])
+        ax.legend()
+    fig.savefig(figures / f"{parameter}_train_cv.png", dpi=200)
+    plt.show()
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 6
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 3. Количество деревьев
+
+При увеличении числа деревьев усреднение обычно делает прогноз ансамбля устойчивее к случайному выбору объектов и признаков. Смотрим, где CV-метрика меняется мало по сравнению с разбросом по фолдам.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 7
+Тип: code
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+plot_sweep("n_estimators")
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 8
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 4. Случайный отбор признаков
+
+max_features ограничивает число признаков-кандидатов **в узле дерева**. В данном Pipeline речь идёт о столбцах после преобразований, включая one-hot. Меньший набор кандидатов может уменьшать сходство деревьев, но отдельное дерево получает меньше возможностей выбрать хорошее ветвление. В классификации отдельно показываем прежний режим sqrt.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 9
+Тип: code
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+plot_sweep("max_features")
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 10
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 5. Bootstrap и размер выборки
+
+При bootstrap=True каждое дерево получает строки, выбранные с возвращением. max_samples задаёт долю строк для числа вытягиваний, а не долю различных карточек. Строки отбираются для дерева, столбцы — среди кандидатов на ветвление. Оба механизма добавляют разнообразие, но действуют на разных этапах обучения.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 11
+Тип: code
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+plot_sweep("max_samples")
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 12
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 6. Out-of-Bag
+
+В стандартном bootstrap делаем $n$ независимых вытягиваний из $n$ объектов. Вероятность пропустить фиксированный объект в одном вытягивании равна $1-1/n$, поэтому вероятность пропустить его во всей выборке равна
+
+$$
+(1-1/n)^n \longrightarrow e^{-1}\approx 0.368.
+$$
+
+Для каждого объекта OOB-прогноз использует только деревья, в bootstrap-выборку которых он не попал. Для классификации берём класс с максимальной OOB-вероятностью, для регрессии переводим OOB-прогноз из логарифмов в рубли. Встроенный oob_score_ не используем: здесь нужны F1-macro и MAPE.
+
+Сравниваем OOB, CV и validation при исходных настроенных параметрах. Предобработка в OOB-модели обучена на полном train. Поэтому OOB не является полностью независимой оценкой всего Pipeline. Кроме того, в CV на каждом фолде для обучения доступно около 80% train.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 13
+Тип: code
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+oob_rows = []
+for task, parameters in fixed.items():
+    X, y = train[features[task]], train[targets[task]]
+    X_val, y_val = validation[features[task]], validation[targets[task]]
+    pipeline = forest_pipeline(task, parameters, oob=True)
+    pipeline.fit(X, model_target(task, y))
+    forest = pipeline.named_steps["model"]
+
+    votes = np.zeros(len(y), dtype=int)
+    for sampled in forest.estimators_samples_:
+        votes += np.bincount(sampled, minlength=len(y)) == 0
+    covered = votes > 0
+    assert covered.any()
+    if task == "price":
+        oob_prediction = forest.oob_prediction_[covered]
+    else:
+        probabilities = forest.oob_decision_function_[covered]
+        np.testing.assert_allclose(probabilities.sum(axis=1), 1)
+        oob_prediction = forest.classes_[probabilities.argmax(axis=1)]
+    assert np.isfinite(oob_prediction).all()
+
+    key = (task, *{**parameters, "max_samples": 1.0}.values())
+    cv = cache[key]
+    oob_rows.append({
+        "task": task, "metric": metric_names[task],
+        "oob": score(task, y.iloc[covered], oob_prediction),
+        "cv_mean": cv["cv_mean"], "cv_std": cv["cv_std"],
+        "validation": score(task, y_val, pipeline.predict(X_val)),
+        "oob_covered": int(covered.sum()), "train_size": len(y),
+        "mean_oob_fraction_per_tree": float(votes.mean() / forest.n_estimators),
+    })
+
+oob_comparison = pd.DataFrame(oob_rows)
+display(oob_comparison.round(4))
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 14
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 7. Эмпирическое разложение MSE
+
+Берём 30 bootstrap-выборок размером с train. На каждом повторе все четыре модели получают одни и те же строки. Обучаем новый преобразователь на строках повтора и применяем его к той же validation. Лес со 100 деревьями сохраняет внутренний bootstrap. Фиксируем random_state моделей, а внешний bootstrap меняется от повтора к повтору.
+
+Пусть $\hat y_{bi}$ — прогноз в рублях для карточки $i$ в повторе $b$, а $\bar{\hat y}_i$ — средний прогноз. При дисперсии с ddof=0 выполняется тождество
+
+$$
+\frac1{Bn}\sum_{b,i}(\hat y_{bi}-y_i)^2 =
+\frac1n\sum_i \operatorname{Var}_{b}(\hat y_{bi}) +
+\frac1n\sum_i(\bar{\hat y}_i-y_i)^2.
+$$
+
+Второе слагаемое измеряет отклонение среднего прогноза от наблюдаемой цены. Истинный bias² потребовал бы знать условное среднее цены без шума, которого у нас нет.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 15
+Тип: code
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+repeats = 30
+rng = np.random.default_rng(seed)
+bootstrap_indices = rng.integers(len(train), size=(repeats, len(train)))
+bias_models = {
+    "Дерево, глубина 3": DecisionTreeRegressor(max_depth=3, random_state=seed),
+    "Дерево, глубина 10": DecisionTreeRegressor(max_depth=10, random_state=seed),
+    "Дерево без ограничения": DecisionTreeRegressor(max_depth=None, random_state=seed),
+    "Лес, 100 деревьев": RandomForestRegressor(n_estimators=100, random_state=seed, n_jobs=1),
+}
+X, y = train[price_features], train["price"]
+X_val = validation[price_features]
+actual = validation["price"].to_numpy()
+bootstrap_predictions = {name: [] for name in bias_models}
+
+for repeat, indices in enumerate(bootstrap_indices, start=1):
+    preprocessing = make_tree_preprocessor("price")
+    fit_X = preprocessing.fit_transform(X.iloc[indices])
+    val_X = preprocessing.transform(X_val)
+    fit_y = np.log1p(y.iloc[indices])
+    for name, model in bias_models.items():
+        model.fit(fit_X, fit_y)
+        prediction = np.expm1(model.predict(val_X)).clip(min=0)
+        assert np.isfinite(prediction).all()
+        bootstrap_predictions[name].append(prediction)
+    if repeat % 5 == 0 or repeat == repeats:
+        print(f"Готово bootstrap-повторов: {repeat}/{repeats}")
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 16
+Тип: code
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+components, card_rows = [], []
+for name, predictions in bootstrap_predictions.items():
+    values = np.asarray(predictions)
+    assert values.shape == (repeats, len(validation))
+    mean_prediction = values.mean(axis=0)
+    variance = values.var(axis=0, ddof=0)
+    mean_error_squared = (mean_prediction - actual) ** 2
+    mse = ((values - actual) ** 2).mean(axis=0)
+    np.testing.assert_allclose(mse, variance + mean_error_squared, rtol=1e-10, atol=1e-8)
+    components.append({
+        "model": name, "mean_prediction_rub": mean_prediction.mean(),
+        "mean_variance_rub2": variance.mean(),
+        "mean_squared_deviation_rub2": mean_error_squared.mean(),
+        "mean_mse_rub2": mse.mean(),
+    })
+    card_rows.append(pd.DataFrame({
+        "sku": validation.index, "model": name, "actual_price_rub": actual,
+        "mean_prediction_rub": mean_prediction,
+        "variance_rub2": variance, "std_rub": np.sqrt(variance),
+        "squared_deviation_rub2": mean_error_squared, "mean_mse_rub2": mse,
+    }))
+
+bias_variance = pd.DataFrame(components)
+bias_by_card = pd.concat(card_rows, ignore_index=True)
+display(bias_variance.round(2))
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 17
+Тип: code
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+ax = bias_variance.set_index("model")[
+    ["mean_variance_rub2", "mean_squared_deviation_rub2"]
+].rename(columns={
+    "mean_variance_rub2": "Дисперсия",
+    "mean_squared_deviation_rub2": "Квадрат отклонения среднего",
+}).plot.barh(stacked=True, figsize=(9, 4))
+ax.set(xlabel="Средний MSE, ₽²", ylabel="")
+ax.figure.tight_layout()
+ax.figure.savefig(figures / "bias_variance_components.png", dpi=200)
+plt.show()
+
+fig, ax = plt.subplots(figsize=(8, 4), layout="constrained")
+bins = np.linspace(0, max(1, bias_by_card["std_rub"].max()), 31)
+for name, rows in bias_by_card.groupby("model", sort=False):
+    ax.hist(rows["std_rub"], bins=bins, histtype="step", linewidth=1.8, label=name)
+ax.set(xlabel="Стандартное отклонение прогноза, ₽", ylabel="Карточек")
+ax.legend()
+fig.savefig(figures / "bootstrap_prediction_std.png", dpi=200)
+plt.show()
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 18
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 8. Сохранение и интерпретация
+
+Смотрим на лучшую среднюю CV-оценку только среди проверенных значений одного параметра. Небольшие различия между точками следует читать вместе с разбросом по фолдам. В разложении сопоставляем дисперсию и отклонение среднего прогноза, а их сумму сверяем с MSE. Таблица по SKU позволяет проверить расчёт для каждой карточки.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 19
+Тип: code
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+leaders = []
+for (task, parameter), rows in curves.groupby(["task", "parameter"], sort=False):
+    order = rows["cv_mean"].idxmin() if task == "price" else rows["cv_mean"].idxmax()
+    leaders.append(curves.loc[order, ["task", "parameter", "value", "metric", "cv_mean", "cv_std"]])
+display(pd.DataFrame(leaders).reset_index(drop=True).round(4))
+
+for name, table in {
+    "bagging_parameter_curves.csv": curves,
+    "bagging_oob_comparison.csv": oob_comparison,
+    "bagging_bias_variance.csv": bias_variance,
+    "bagging_bias_variance_by_sku.csv": bias_by_card,
+}.items():
+    table.to_csv(reports / name, index=False)
+--- Сохранённые выводы ---
+(нет)

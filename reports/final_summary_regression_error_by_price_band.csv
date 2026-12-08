@@ -1,0 +1,5 @@
+price_band,n_cards,mae_rub,mape_pct,mean_residual_rub,source
+до 1500 ₽,248,162.22169487952226,14.898156503040088,-79.69698117640019,reports/price_regression_final_predictions.csv; notebooks/03_08_price_regression_final.ipynb
+1500–3000 ₽,419,198.9941885202799,9.643764638633218,34.81687875384458,reports/price_regression_final_predictions.csv; notebooks/03_08_price_regression_final.ipynb
+3000–6000 ₽,74,852.2573479712815,22.192858285114006,665.8147326505507,reports/price_regression_final_predictions.csv; notebooks/03_08_price_regression_final.ipynb
+выше 6000 ₽,17,2743.6647732731367,22.63336542918685,2452.3701744701266,reports/price_regression_final_predictions.csv; notebooks/03_08_price_regression_final.ipynb

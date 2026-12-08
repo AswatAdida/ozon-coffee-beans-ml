@@ -1,0 +1,617 @@
+Источник: notebooks/03_15_learning_curves.ipynb
+
+========================================================================
+Ячейка 1
+Тип: markdown
+Номер выполнения: —
+# 3.15. Кривые обучения и диагностика переобучения
+
+Сравниваем одиночные деревья и ансамбли на train эксперимента A. Выбранные ранее
+конфигурации используются без нового поиска. Кривые показывают среднее и разброс
+метрик на пяти фолдах. Разрыв между обучающей и отложенной частями помогает
+диагностировать обобщение и не служит численной оценкой bias или variance.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 2
+Тип: markdown
+Номер выполнения: —
+## 1. Данные и конфигурации
+
+В регрессии берём исходное дерево из 03.04 и два настроенных ансамбля из 03.08. Все три модели обучаем на log1p цены, как в исходном сравнении.
+В классификации берём исходное дерево из 03.05, настроенный Random Forest из поиска
+03.07 (**200 деревьев, max_features='sqrt'**) и финальный CatBoost из 03.12.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 3
+Тип: code
+Номер выполнения: 1
+import json
+from pathlib import Path
+import sys
+from time import perf_counter
+
+root = Path.cwd()
+if root.name == "notebooks":
+    root = root.parent
+assert Path(sys.prefix).resolve() == (root / ".venv").resolve(), "Выберите ядро проекта из .venv"
+sys.path.insert(0, str(root))
+
+from IPython.display import Markdown, display
+from catboost import CatBoostClassifier, CatBoostRegressor
+from joblib import cpu_count
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from sklearn.base import clone
+from sklearn.ensemble import RandomForestClassifier, RandomForestRegressor
+from sklearn.metrics import f1_score, mean_absolute_percentage_error
+from sklearn.model_selection import KFold, StratifiedKFold, StratifiedShuffleSplit
+from sklearn.pipeline import Pipeline
+from sklearn.tree import DecisionTreeClassifier, DecisionTreeRegressor
+from src.preprocessing import categorical_features, make_tree_preprocessor, popularity_features, prepare_catboost, price_features
+
+sns.set_theme(style="whitegrid")
+reports = root / "reports"
+seed = 42
+classes = [0, 1, 2, 3]
+target = "popularity_class"
+assert len(set(price_features)) == 14 and len(set(popularity_features)) == 15
+assert popularity_features == [*price_features, "price"]
+assert "price" not in price_features and target not in popularity_features
+
+assignment = pd.read_csv(root / "data/splits/random_split.csv", dtype={"sku": "string"})
+train_skus = pd.Index(assignment.loc[assignment["split"].eq("train"), "sku"])
+assert len(train_skus) == 3537 and train_skus.is_unique and train_skus.notna().all()
+chunks = pd.read_csv(root / "data/processed/coffee_beans_eda.csv",
+                     usecols=["sku", *popularity_features, target], dtype={"sku": "string"}, chunksize=1000)
+train = pd.concat([chunk.loc[chunk["sku"].isin(train_skus)] for chunk in chunks]).set_index("sku")
+assert train.index.is_unique and set(train.index) == set(train_skus)
+train = train.loc[train_skus]
+assert train[target].notna().all() and sorted(train[target].unique()) == classes
+assert np.isfinite(train["price"]).all() and train["price"].gt(0).all()
+
+rf_reg = dict(n_estimators=200, max_depth=None, min_samples_split=2, min_samples_leaf=1)
+cat_reg = dict(iterations=1000, depth=8, learning_rate=0.1, l2_leaf_reg=5)
+reg_params = pd.read_csv(reports / "price_regression_tuning_best_params.csv").set_index("variant")
+assert rf_reg == json.loads(reg_params.loc["rf_log", "params"])
+assert cat_reg == json.loads(reg_params.loc["catboost", "params"])
+rf_cls = dict(n_estimators=200, max_depth=None, min_samples_split=2, min_samples_leaf=1)
+cat_cls = dict(depth=4, iterations=1000, learning_rate=0.1, l2_leaf_reg=3)
+cls_params = pd.read_csv(reports / "popularity_classification_tuning_best_params.csv").set_index("model")
+assert rf_cls == json.loads(cls_params.loc["Random Forest", "params"])
+assert cat_cls == json.loads(cls_params.loc["CatBoost", "params"])
+
+def tree_pipeline(task, model):
+    return Pipeline([("preprocessing", make_tree_preprocessor(task)), ("model", model)])
+
+cat_fixed = dict(random_seed=seed, verbose=False, allow_writing_files=False)
+models = {
+    "price": [
+        ("tree", "Decision Tree · 03.04 · log1p", tree_pipeline("price", DecisionTreeRegressor(random_state=seed))),
+        ("rf_log", "Random Forest · log1p", tree_pipeline(
+            "price", RandomForestRegressor(**rf_reg, max_features=1.0, random_state=seed, n_jobs=1))),
+        ("catboost_log", "CatBoost · log1p", CatBoostRegressor(**cat_reg, **cat_fixed, thread_count=4)),
+    ],
+    "popularity": [
+        ("tree", "Decision Tree · 03.05", tree_pipeline("popularity", DecisionTreeClassifier(random_state=seed))),
+        ("rf_tuned", "Random Forest · 03.07", tree_pipeline(
+            "popularity", RandomForestClassifier(**rf_cls, max_features="sqrt", random_state=seed, n_jobs=1))),
+        ("catboost", "CatBoost · финальный", CatBoostClassifier(
+            **cat_cls, **cat_fixed, thread_count=min(4, cpu_count()))),
+    ],
+}
+features = {"price": price_features, "popularity": popularity_features}
+targets = {"price": train["price"], "popularity": train[target].astype(int)}
+metric_labels = {"price": "MAPE, %", "popularity": "F1-macro"}
+task_labels = {"price": "Регрессия цены", "popularity": "Классификация популярности"}
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 4
+Тип: markdown
+Номер выполнения: —
+## 2. Фолды, подвыборки и расчёт метрик
+
+Используем явный цикл, чтобы передать CatBoost категориальные признаки при fit и
+сравнить все модели на одних и тех же вложенных подвыборках. Для регрессии перемешиваем
+обучающие индексы фолда и берём префиксы. Для классификации последовательно уменьшаем
+подвыборку со стратификацией. Размер округляется вниз от размера обучающей части своего
+фолда. Каждый fit начинается с новой модели и новой предобработки.
+
+Разрыв положителен, когда качество на train лучше. Для MAPE считаем CV − train,
+для F1-macro считаем train − CV. Время fit включает подготовку обучающей матрицы
+CatBoost или работу sklearn-пайплайна. Время на fit, предсказания и метрики сохраняем отдельно.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 5
+Тип: code
+Номер выполнения: 2
+fractions = [0.10, 0.25, 0.50, 0.75, 1.0]
+folds = {
+    "price": list(KFold(n_splits=5, shuffle=True, random_state=seed).split(train)),
+    "popularity": list(StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
+                       .split(train, targets["popularity"])),
+}
+subsets = {}
+for task, task_folds in folds.items():
+    for fold, (fit_idx, cv_idx) in enumerate(task_folds, 1):
+        chosen = np.random.default_rng(seed + fold).permutation(fit_idx)
+        for fraction in reversed(fractions):
+            size = int(len(fit_idx) * fraction)
+            if task == "price":
+                chosen = chosen[:size]
+            elif size < len(chosen):
+                splitter = StratifiedShuffleSplit(n_splits=1, train_size=size, random_state=seed + fold)
+                selected, _ = next(splitter.split(np.zeros(len(chosen)), targets[task].iloc[chosen]))
+                chosen = chosen[selected]
+            assert len(chosen) == size and np.intersect1d(chosen, cv_idx).size == 0
+            if task == "popularity":
+                assert sorted(targets[task].iloc[chosen].unique()) == classes
+                assert sorted(targets[task].iloc[cv_idx].unique()) == classes
+            subsets[task, fold, fraction] = (np.sort(chosen), cv_idx)
+        for small, large in zip(fractions, fractions[1:]):
+            assert set(subsets[task, fold, small][0]).issubset(subsets[task, fold, large][0])
+
+def score(task, actual, prediction):
+    if task == "price":
+        return 100 * mean_absolute_percentage_error(actual, prediction)
+    return f1_score(actual, prediction, labels=classes, average="macro", zero_division=0)
+
+def evaluate_point(task, fold, fraction, config):
+    key, label, base = config
+    fit_idx, cv_idx = subsets[task, fold, fraction]
+    X_fit = train.iloc[fit_idx][features[task]]
+    X_cv = train.iloc[cv_idx][features[task]]
+    y_fit, y_cv = targets[task].iloc[fit_idx], targets[task].iloc[cv_idx]
+    estimator = clone(base)
+    is_catboost = isinstance(estimator, (CatBoostClassifier, CatBoostRegressor))
+    log_target = task == "price"
+    started = perf_counter()
+    if is_catboost:
+        X_fit = prepare_catboost(X_fit, task)
+        estimator.fit(X_fit, np.log1p(y_fit) if log_target else y_fit, cat_features=categorical_features)
+    else:
+        estimator.fit(X_fit, np.log1p(y_fit) if log_target else y_fit)
+    fit_seconds = perf_counter() - started
+    if is_catboost:
+        X_cv = prepare_catboost(X_cv, task)
+    train_prediction = np.asarray(estimator.predict(X_fit)).ravel()
+    cv_prediction = np.asarray(estimator.predict(X_cv)).ravel()
+    assert np.isfinite(train_prediction).all() and np.isfinite(cv_prediction).all()
+    if task == "price":
+        if log_target:
+            train_prediction, cv_prediction = np.expm1(train_prediction), np.expm1(cv_prediction)
+        train_prediction, cv_prediction = train_prediction.clip(min=0), cv_prediction.clip(min=0)
+    else:
+        assert np.isin(train_prediction, classes).all() and np.isin(cv_prediction, classes).all()
+    train_score = score(task, y_fit, train_prediction)
+    cv_score = score(task, y_cv, cv_prediction)
+    gap = cv_score - train_score if task == "price" else train_score - cv_score
+    return {
+        "task": task, "model_id": key, "model": label, "metric": metric_labels[task],
+        "fold": fold, "train_fraction": fraction, "n_train": len(fit_idx), "n_cv": len(cv_idx),
+        "train_score": train_score, "cv_score": cv_score, "gap": gap,
+        "fit_seconds": fit_seconds, "elapsed_seconds": perf_counter() - started,
+    }
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 6
+Тип: markdown
+Номер выполнения: —
+## 3. Пилотная оценка времени
+
+На первом фолде измеряем полный размер для каждой модели. Для планирования
+умножаем длительность этих шести точек на 25. Это грубая оценка, которая использует
+время полного размера и для меньших подвыборок. Шесть пилотных точек используются в итоговых кривых.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 7
+Тип: code
+Номер выполнения: 3
+pilot = {}
+for task, configs in models.items():
+    for config in configs:
+        pilot[task, config[0]] = evaluate_point(task, 1, 1.0, config)
+pilot_times = pd.DataFrame(pilot.values())
+estimated_seconds = 25 * pilot_times["elapsed_seconds"].sum()
+display(pilot_times[["task", "model", "n_train", "fit_seconds", "elapsed_seconds"]].round(3))
+print(f"Оценка на 150 точек CV — {estimated_seconds / 60:.2f} мин.")
+--- Сохранённые выводы ---
+
+[Вывод 1: stream]
+Оценка на 150 точек CV — 9.71 мин.
+
+
+[Вывод 2: display_data]
+--- text/plain ---
+         task                          model  ...  fit_seconds  elapsed_seconds
+0       price  Decision Tree · 03.04 · log1p  ...        0.192            0.222
+1       price          Random Forest · log1p  ...       11.220           11.438
+2       price               CatBoost · log1p  ...        4.175            4.210
+3  popularity          Decision Tree · 03.05  ...        0.075            0.115
+4  popularity          Random Forest · 03.07  ...        2.733            2.917
+5  popularity           CatBoost · финальный  ...        4.376            4.410
+
+[6 rows x 5 columns]
+
+========================================================================
+Ячейка 8
+Тип: markdown
+Номер выполнения: —
+## 4. Полные кривые
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 9
+Тип: code
+Номер выполнения: 4
+started = perf_counter()
+rows = []
+for task, configs in models.items():
+    for config in configs:
+        for fold in range(1, 6):
+            for fraction in fractions:
+                point = pilot[task, config[0]] if (fold, fraction) == (1, 1.0) else evaluate_point(
+                    task, fold, fraction, config,
+                )
+                rows.append(point)
+        print(f"{task_labels[task]} · {config[1]}")
+by_fold = pd.DataFrame(rows)
+assert len(by_fold) == 150
+assert not by_fold.duplicated(["task", "model_id", "fold", "train_fraction"]).any()
+
+grouping = ["task", "model_id", "model", "metric", "train_fraction"]
+def population_std(values):
+    return values.std(ddof=0)
+
+summary = by_fold.groupby(grouping, sort=False, as_index=False).agg(
+    n_folds=("fold", "count"), n_train_min=("n_train", "min"), n_train_max=("n_train", "max"),
+    n_train_mean=("n_train", "mean"), train_mean=("train_score", "mean"),
+    train_sd=("train_score", population_std), cv_mean=("cv_score", "mean"),
+    cv_sd=("cv_score", population_std), gap_mean=("gap", "mean"), gap_sd=("gap", population_std),
+    fit_seconds_mean=("fit_seconds", "mean"), fit_seconds_sd=("fit_seconds", population_std),
+    fit_seconds_total=("fit_seconds", "sum"), elapsed_seconds_total=("elapsed_seconds", "sum"),
+)
+assert len(summary) == 30 and summary["n_folds"].eq(5).all()
+experiment_seconds = perf_counter() - started + pilot_times["elapsed_seconds"].sum()
+print(f"Полный расчёт с пилотом — {experiment_seconds / 60:.2f} мин.")
+display(summary.round(4))
+--- Сохранённые выводы ---
+
+[Вывод 1: stream]
+Регрессия цены · Decision Tree · 03.04 · log1p
+Регрессия цены · Random Forest · log1p
+Регрессия цены · CatBoost · log1p
+Классификация популярности · Decision Tree · 03.05
+Классификация популярности · Random Forest · 03.07
+Классификация популярности · CatBoost · финальный
+Полный расчёт с пилотом — 5.27 мин.
+
+
+[Вывод 2: display_data]
+--- text/plain ---
+          task      model_id  ...  fit_seconds_total  elapsed_seconds_total
+0        price          tree  ...             0.1777                 0.3769
+1        price          tree  ...             0.3312                 0.5755
+2        price          tree  ...             0.3268                 0.5430
+3        price          tree  ...             0.4164                 0.6104
+4        price          tree  ...             0.6194                 0.8613
+5        price        rf_log  ...             2.7913                 3.2397
+6        price        rf_log  ...             8.1324                 8.5417
+7        price        rf_log  ...            20.1890                20.7345
+8        price        rf_log  ...            34.4952                35.1976
+9        price        rf_log  ...            54.1646                54.9882
+10       price  catboost_log  ...            13.2939                13.4029
+11       price  catboost_log  ...            14.1791                14.3159
+12       price  catboost_log  ...            15.8181                15.9908
+13       price  catboost_log  ...            17.3297                17.5236
+14       price  catboost_log  ...            18.9549                19.1189
+15  popularity          tree  ...             0.1347                 0.3206
+16  popularity          tree  ...             0.1562                 0.3358
+17  popularity          tree  ...             0.1964                 0.3686
+18  popularity          tree  ...             0.3896                 0.5785
+19  popularity          tree  ...             0.4209                 0.6372
+20  popularity      rf_tuned  ...             1.6552                 1.9474
+21  popularity      rf_tuned  ...             2.8116                 3.1915
+22  popularity      rf_tuned  ...             5.4929                 6.0704
+23  popularity      rf_tuned  ...             8.0409                 8.6593
+24  popularity      rf_tuned  ...            11.9895                12.7810
+25  popularity      catboost  ...             8.2684                 8.3593
+26  popularity      catboost  ...            11.3962                11.4999
+27  popularity      catboost  ...            14.8275                14.9437
+28  popularity      catboost  ...            17.9424                18.0779
+29  popularity      catboost  ...            21.3619                21.4977
+
+[30 rows x 19 columns]
+
+========================================================================
+Ячейка 10
+Тип: markdown
+Номер выполнения: —
+## 5. Графики и экспорт
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 11
+Тип: code
+Номер выполнения: 5
+figures = reports / "figures" / "learning_curves"
+figures.mkdir(parents=True, exist_ok=True)
+
+def save_figure(fig, filename):
+    fig.tight_layout()
+    fig.savefig(figures / f"{filename}.png", dpi=200, bbox_inches="tight")
+    plt.show()
+    plt.close(fig)
+
+def draw_band(ax, points, column, label):
+    x = points["n_train_mean"].to_numpy()
+    center = points[f"{column}_mean"].to_numpy()
+    spread = points[f"{column}_sd"].to_numpy()
+    line, = ax.plot(x, center, marker="o", label=label)
+    ax.fill_between(x, center - spread, center + spread, color=line.get_color(), alpha=0.16)
+
+for task, configs in models.items():
+    direction = "меньше — лучше" if task == "price" else "больше — лучше"
+    ylabel = f"{metric_labels[task]} ({direction})"
+    for key, label, _ in configs:
+        points = summary.loc[summary["task"].eq(task) & summary["model_id"].eq(key)].sort_values("train_fraction")
+        fig, ax = plt.subplots(figsize=(8, 5))
+        draw_band(ax, points, "train", "Train")
+        draw_band(ax, points, "cv", "CV")
+        ax.set(title=f"{task_labels[task]} · {label}", xlabel="Карточек в обучающей подвыборке",
+               ylabel=ylabel)
+        ax.legend()
+        save_figure(fig, f"{task}_{key}")
+    comparison_fig, comparison_ax = plt.subplots(figsize=(8, 5))
+    for key, label, _ in configs:
+        points = summary.loc[summary["task"].eq(task) & summary["model_id"].eq(key)].sort_values("train_fraction")
+        draw_band(comparison_ax, points, "cv", label)
+    comparison_ax.set(title=f"{task_labels[task]} · сравнение CV", xlabel="Карточек в обучающей подвыборке",
+                      ylabel=ylabel)
+    comparison_ax.legend()
+    save_figure(comparison_fig, f"{task}_cv_comparison")
+
+for name, frame in [("by_fold", by_fold), ("summary", summary), ("pilot", pilot_times)]:
+    path = reports / f"learning_curves_{name}.csv"
+    frame.to_csv(path, index=False, encoding="utf-8")
+    print(f"{path.relative_to(root)} — {len(frame)} строк")
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+price_tree.png
+
+[Вывод 2: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+price_rf_log.png
+
+[Вывод 3: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+price_catboost_log.png
+
+[Вывод 4: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+price_cv_comparison.png
+
+[Вывод 5: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+popularity_tree.png
+
+[Вывод 6: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+popularity_rf_tuned.png
+
+[Вывод 7: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+popularity_catboost.png
+
+[Вывод 8: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+popularity_cv_comparison.png
+
+[Вывод 9: stream]
+reports/learning_curves_by_fold.csv — 150 строк
+reports/learning_curves_summary.csv — 30 строк
+reports/learning_curves_pilot.csv — 6 строк
+
+
+========================================================================
+Ячейка 12
+Тип: markdown
+Номер выполнения: —
+## 6. Интерпретация
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 13
+Тип: code
+Номер выполнения: 6
+paragraphs = []
+for task, configs in models.items():
+    paragraphs.append(f"### {task_labels[task]}")
+    for key, label, _ in configs:
+        points = summary.loc[summary["task"].eq(task) & summary["model_id"].eq(key)].set_index("train_fraction")
+        first, late, full = points.loc[0.10], points.loc[0.75], points.loc[1.0]
+        paragraphs.append(
+            f"- **{label}.** CV при 10% {first.cv_mean:.4f}, при 75% {late.cv_mean:.4f}, "
+            f"при 100% {full.cv_mean:.4f} ± {full.cv_sd:.4f}. "
+            f"Изменение 75% → 100% {full.cv_mean - late.cv_mean:+.4f}. "
+            f"Разрыв при 10% {first.gap_mean:.4f}, при 100% {full.gap_mean:.4f}."
+        )
+        gain = late.cv_mean - full.cv_mean if task == "price" else full.cv_mean - late.cv_mean
+        if gain <= 0:
+            paragraphs.append("  На последнем шаге улучшения CV не наблюдается.")
+        elif gain < full.cv_sd:
+            paragraphs.append("  На последнем шаге CV улучшается, а прирост меньше SD полного размера.")
+        else:
+            paragraphs.append("  На последнем шаге CV улучшается на величину не меньше SD полного размера.")
+    full_curves = summary.loc[summary["task"].eq(task) & summary["train_fraction"].eq(1.0)]
+    tree = full_curves.loc[full_curves["model_id"].eq("tree")].iloc[0]
+    for ensemble in full_curves.loc[~full_curves["model_id"].eq("tree")].itertuples(index=False):
+        paragraphs.append(
+            f"На полном размере {ensemble.model} относительно одиночного дерева меняет CV "
+            f"на {ensemble.cv_mean - tree.cv_mean:+.4f} и разрыв на {ensemble.gap_mean - tree.gap_mean:+.4f}."
+        )
+
+paragraphs.append(
+    "Более высокое качество на обучающих подвыборках при устойчивом разрыве с CV указывает на "
+    "переобучение. Сравнение разрывов у дерева и ансамблей помогает увидеть, насколько различается "
+    "обобщение. Разрывы и SD не измеряют bias или variance напрямую."
+)
+paragraphs.append(
+    "Улучшение CV между 75% и 100% даёт основание проверять пользу дополнительной разметки. "
+    "Если прирост мал относительно разброса между фолдами или меняет знак, эта кривая не даёт "
+    "уверенного прогноза эффекта за пределами изученного диапазона."
+)
+display(Markdown("\n\n".join(paragraphs)))
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/markdown ---
+### Регрессия цены
+
+- **Decision Tree · 03.04 · log1p.** CV при 10% 26.7638, при 75% 19.0000, при 100% 17.7515 ± 0.6565. Изменение 75% → 100% -1.2486. Разрыв при 10% 25.8077, при 100% 15.0115.
+
+  На последнем шаге CV улучшается на величину не меньше SD полного размера.
+
+- **Random Forest · log1p.** CV при 10% 21.0696, при 75% 15.0769, при 100% 14.5152 ± 0.4269. Изменение 75% → 100% -0.5617. Разрыв при 10% 12.7715, при 100% 7.6482.
+
+  На последнем шаге CV улучшается на величину не меньше SD полного размера.
+
+- **CatBoost · log1p.** CV при 10% 22.8311, при 75% 17.1102, при 100% 16.1969 ± 0.2926. Изменение 75% → 100% -0.9133. Разрыв при 10% 8.6741, при 100% 3.8438.
+
+  На последнем шаге CV улучшается на величину не меньше SD полного размера.
+
+На полном размере Random Forest · log1p относительно одиночного дерева меняет CV на -3.2363 и разрыв на -7.3633.
+
+На полном размере CatBoost · log1p относительно одиночного дерева меняет CV на -1.5545 и разрыв на -11.1678.
+
+### Классификация популярности
+
+- **Decision Tree · 03.05.** CV при 10% 0.4443, при 75% 0.6506, при 100% 0.6857 ± 0.0215. Изменение 75% → 100% +0.0351. Разрыв при 10% 0.5543, при 100% 0.3120.
+
+  На последнем шаге CV улучшается на величину не меньше SD полного размера.
+
+- **Random Forest · 03.07.** CV при 10% 0.4898, при 75% 0.6854, при 100% 0.7120 ± 0.0180. Изменение 75% → 100% +0.0266. Разрыв при 10% 0.5088, при 100% 0.2857.
+
+  На последнем шаге CV улучшается на величину не меньше SD полного размера.
+
+- **CatBoost · финальный.** CV при 10% 0.5062, при 75% 0.7065, при 100% 0.7318 ± 0.0157. Изменение 75% → 100% +0.0253. Разрыв при 10% 0.3262, при 100% 0.0944.
+
+  На последнем шаге CV улучшается на величину не меньше SD полного размера.
+
+На полном размере Random Forest · 03.07 относительно одиночного дерева меняет CV на +0.0263 и разрыв на -0.0263.
+
+На полном размере CatBoost · финальный относительно одиночного дерева меняет CV на +0.0461 и разрыв на -0.2176.
+
+Более высокое качество на обучающих подвыборках при устойчивом разрыве с CV указывает на переобучение. Сравнение разрывов у дерева и ансамблей помогает увидеть, насколько различается обобщение. Разрывы и SD не измеряют bias или variance напрямую.
+
+Улучшение CV между 75% и 100% даёт основание проверять пользу дополнительной разметки. Если прирост мал относительно разброса между фолдами или меняет знак, эта кривая не даёт уверенного прогноза эффекта за пределами изученного диапазона.
+--- text/plain ---
+### Регрессия цены
+
+- **Decision Tree · 03.04 · log1p.** CV при 10% 26.7638, при 75% 19.0000, при 100% 17.7515 ± 0.6565. Изменение 75% → 100% -1.2486. Разрыв при 10% 25.8077, при 100% 15.0115.
+
+  На последнем шаге CV улучшается на величину не меньше SD полного размера.
+
+- **Random Forest · log1p.** CV при 10% 21.0696, при 75% 15.0769, при 100% 14.5152 ± 0.4269. Изменение 75% → 100% -0.5617. Разрыв при 10% 12.7715, при 100% 7.6482.
+
+  На последнем шаге CV улучшается на величину не меньше SD полного размера.
+
+- **CatBoost · log1p.** CV при 10% 22.8311, при 75% 17.1102, при 100% 16.1969 ± 0.2926. Изменение 75% → 100% -0.9133. Разрыв при 10% 8.6741, при 100% 3.8438.
+
+  На последнем шаге CV улучшается на величину не меньше SD полного размера.
+
+На полном размере Random Forest · log1p относительно одиночного дерева меняет CV на -3.2363 и разрыв на -7.3633.
+
+На полном размере CatBoost · log1p относительно одиночного дерева меняет CV на -1.5545 и разрыв на -11.1678.
+
+### Классификация популярности
+
+- **Decision Tree · 03.05.** CV при 10% 0.4443, при 75% 0.6506, при 100% 0.6857 ± 0.0215. Изменение 75% → 100% +0.0351. Разрыв при 10% 0.5543, при 100% 0.3120.
+
+  На последнем шаге CV улучшается на величину не меньше SD полного размера.
+
+- **Random Forest · 03.07.** CV при 10% 0.4898, при 75% 0.6854, при 100% 0.7120 ± 0.0180. Изменение 75% → 100% +0.0266. Разрыв при 10% 0.5088, при 100% 0.2857.
+
+  На последнем шаге CV улучшается на величину не меньше SD полного размера.
+
+- **CatBoost · финальный.** CV при 10% 0.5062, при 75% 0.7065, при 100% 0.7318 ± 0.0157. Изменение 75% → 100% +0.0253. Разрыв при 10% 0.3262, при 100% 0.0944.
+
+  На последнем шаге CV улучшается на величину не меньше SD полного размера.
+
+На полном размере Random Forest · 03.07 относительно одиночного дерева меняет CV на +0.0263 и разрыв на -0.0263.
+
+На полном размере CatBoost · финальный относительно одиночного дерева меняет CV на +0.0461 и разрыв на -0.2176.
+
+Более высокое качество на обучающих подвыборках при устойчивом разрыве с CV указывает на переобучение. Сравнение разрывов у дерева и ансамблей помогает увидеть, насколько различается обобщение. Разрывы и SD не измеряют bias или variance напрямую.
+
+Улучшение CV между 75% и 100% даёт основание проверять пользу дополнительной разметки. Если прирост мал относительно разброса между фолдами или меняет знак, эта кривая не даёт уверенного прогноза эффекта за пределами изученного диапазона.
+
+========================================================================
+Полная таблица reports/learning_curves_pilot.csv
+task	model_id	model	metric	fold	train_fraction	n_train	n_cv	train_score	cv_score	gap	fit_seconds	elapsed_seconds
+price	tree	Decision Tree · 03.04 · log1p	MAPE, %	1	1.0	2829	708	2.7330544484343235	17.66523215487699	14.932177706442666	0.19216782999865245	0.22240004999912344
+price	rf_log	Random Forest · log1p	MAPE, %	1	1.0	2829	708	6.820418102254278	14.582894997065802	7.762476894811524	11.219627263999428	11.438326331997814
+price	catboost_log	CatBoost · log1p	MAPE, %	1	1.0	2829	708	12.106402698302519	15.99041170642902	3.884009008126501	4.175420141000359	4.21048403000168
+popularity	tree	Decision Tree · 03.05	F1-macro	1	1.0	2829	708	0.9980296052718765	0.6578013971282614	0.3402282081436151	0.07480021299852524	0.11543642999458825
+popularity	rf_tuned	Random Forest · 03.07	F1-macro	1	1.0	2829	708	0.9980281328737431	0.7053840666278293	0.2926440662459139	2.732568841005559	2.9171272030071123
+popularity	catboost	CatBoost · финальный	F1-macro	1	1.0	2829	708	0.832877325299216	0.7373991353773948	0.09547818992182122	4.376162015003501	4.410154616998625
+
+========================================================================
+Полная таблица reports/learning_curves_summary.csv
+task	model_id	model	metric	train_fraction	n_folds	n_train_min	n_train_max	n_train_mean	train_mean	train_sd	cv_mean	cv_sd	gap_mean	gap_sd	fit_seconds_mean	fit_seconds_sd	fit_seconds_total	elapsed_seconds_total
+price	tree	Decision Tree · 03.04 · log1p	MAPE, %	0.1	5	282	283	282.6	0.9560707406943008	0.1524203814164623	26.763808513672398	1.450521071846997	25.807737772978093	1.4451079114290362	0.03554773679788923	0.014522961837739443	0.17773868398944614	0.37687113199353917
+price	tree	Decision Tree · 03.04 · log1p	MAPE, %	0.25	5	707	707	707.0	1.5668186505133734	0.197706466714631	23.18208402046822	1.9252368759179284	21.615265369954848	1.8523139259030768	0.06623474799998803	0.02565122200959919	0.33117373999994015	0.5755371990017011
+price	tree	Decision Tree · 03.04 · log1p	MAPE, %	0.5	5	1414	1415	1414.6	2.1218786377561476	0.042573648063284585	20.068261562780457	1.5971982087109342	17.946382925024306	1.5819093990572246	0.06535751400078879	0.014799761872206689	0.326787570003944	0.5430165729994769
+price	tree	Decision Tree · 03.04 · log1p	MAPE, %	0.75	5	2121	2122	2121.6	2.470957535612412	0.014261865955288649	19.000016372891984	0.612346424394468	16.52905883727957	0.613252810558942	0.08327692439925158	0.020692048324094065	0.4163846219962579	0.6103565619923756
+price	tree	Decision Tree · 03.04 · log1p	MAPE, %	1.0	5	2829	2830	2829.6	2.7399098732808453	0.03734232584895394	17.75145647349708	0.6565159856284921	15.011546600216231	0.619921925759567	0.1238763398010633	0.04031484141709524	0.6193816990053165	0.8612736070062965
+price	rf_log	Random Forest · log1p	MAPE, %	0.1	5	282	283	282.6	8.29815422687973	0.5627707633783201	21.06964692566915	0.9274204859173792	12.771492698789421	1.0927988716009736	0.558266240201192	0.0486219526326978	2.79133120100596	3.2397242880033446
+price	rf_log	Random Forest · log1p	MAPE, %	0.25	5	707	707	707.0	7.493014009793548	0.29318278640393886	18.532180170578236	1.1007201772357191	11.03916616078469	1.0835722071259937	1.6264859916031127	0.19331088364785964	8.132429958015564	8.541679824011226
+price	rf_log	Random Forest · log1p	MAPE, %	0.5	5	1414	1415	1414.6	7.189253419072122	0.09323250771488237	16.298030333542705	0.6778140674420234	9.108776914470582	0.654006216483191	4.037795858999016	0.2715000005071456	20.18897929499508	20.734512913004437
+price	rf_log	Random Forest · log1p	MAPE, %	0.75	5	2121	2122	2121.6	6.992074094565419	0.02435726997035436	15.0769286160964	0.3335015643212972	8.08485452153098	0.34144402832725285	6.899048373199184	0.19740964322617038	34.49524186599592	35.19764451099036
+price	rf_log	Random Forest · log1p	MAPE, %	1.0	5	2829	2830	2829.6	6.866995005815244	0.05028011805795269	14.515191940836257	0.42692449635609453	7.648196935021012	0.46979744310216426	10.832926069798123	1.0809548839385792	54.16463034899061	54.988244667998515
+price	catboost_log	CatBoost · log1p	MAPE, %	0.1	5	282	283	282.6	14.156962656270148	0.7761487537563015	22.83110898852402	1.3159310037736465	8.674146332253871	1.3290447724904269	2.658774380998511	0.06940253627274076	13.293871904992557	13.402924141009862
+price	catboost_log	CatBoost · log1p	MAPE, %	0.25	5	707	707	707.0	13.333004391835308	0.24026133056868834	20.100465910776098	0.8604677370335032	6.767461518940789	0.9065818905904073	2.8358276318002025	0.07008189303467062	14.179138159001013	14.315854040993145
+price	catboost_log	CatBoost · log1p	MAPE, %	0.5	5	1414	1415	1414.6	13.113850374356833	0.2710381624856537	18.34498927611279	0.9202850822744068	5.23113890175596	0.7524411306705977	3.1636147897996123	0.0925095510710963	15.818073948998062	15.99079161100235
+price	catboost_log	CatBoost · log1p	MAPE, %	0.75	5	2121	2122	2121.6	12.714979664710281	0.3559114159748418	17.110227646353216	0.4624318080546154	4.395247981642937	0.3565782528094479	3.4659313157986618	0.08858484934661925	17.32965657899331	17.52359388399782
+price	catboost_log	CatBoost · log1p	MAPE, %	1.0	5	2829	2830	2829.6	12.35314872452239	0.13403913267047612	16.196911236058263	0.29261294443001923	3.8437625115358722	0.3159748158494833	3.7909808796001014	0.2059255532148606	18.954904398000508	19.11892548300966
+popularity	tree	Decision Tree · 03.05	F1-macro	0.1	5	282	283	282.6	0.9986539432359866	0.001651250852392441	0.4443441604682796	0.022301061843507556	0.5543097827677069	0.021497485754773313	0.026940878399182112	0.009870961654184034	0.13470439199591056	0.32058944900200004
+popularity	tree	Decision Tree · 03.05	F1-macro	0.25	5	707	707	707.0	0.9984224819095271	0.0018534058901799608	0.5075635793878603	0.031447982848729114	0.49085890252166653	0.031136520929420142	0.031243190601526295	0.014285399960447472	0.15621595300763147	0.33584509399952367
+popularity	tree	Decision Tree · 03.05	F1-macro	0.5	5	1414	1415	1414.6	0.9980364172810887	0.0014590390821148907	0.6109258957162285	0.012991011518168779	0.3871105215648602	0.01322195645411869	0.03928366220206954	0.0047331478300319295	0.19641831101034768	0.36860019701271085
+popularity	tree	Decision Tree · 03.05	F1-macro	0.75	5	2121	2122	2121.6	0.9978903142830358	0.0005002595242790601	0.6505675670531961	0.02041653770110144	0.34732274722983963	0.020047528016782556	0.07792734359973111	0.02519663542700298	0.3896367179986555	0.5785007040030905
+popularity	tree	Decision Tree · 03.05	F1-macro	1.0	5	2829	2830	2829.6	0.997699934275116	0.00029761091807129	0.6856726911322617	0.021487162999054326	0.31202724314285424	0.021644634163960466	0.08417613279889338	0.027099612319550256	0.4208806639944669	0.6371857959893532
+popularity	rf_tuned	Random Forest · 03.07	F1-macro	0.1	5	282	283	282.6	0.9986539432359866	0.001651250852392441	0.48981380390778745	0.012148974076352495	0.5088401393281992	0.01318241638115437	0.3310358662012732	0.05731454023564947	1.6551793310063658	1.9474109880029573
+popularity	rf_tuned	Random Forest · 03.07	F1-macro	0.25	5	707	707	707.0	0.9984213043333486	0.0018556201798745856	0.5857794875262045	0.01038067430655082	0.41264181680714423	0.009976378054476554	0.5623145300007308	0.07494233987153606	2.8115726500036544	3.1914805170017644
+popularity	rf_tuned	Random Forest · 03.07	F1-macro	0.5	5	1414	1415	1414.6	0.9980345415985061	0.0014612837465670199	0.653539683517159	0.007954461785233092	0.3444948580813471	0.006652345191421674	1.0985766229976435	0.09816125411641308	5.492883114988217	6.070425685000373
+popularity	rf_tuned	Random Forest · 03.07	F1-macro	0.75	5	2121	2122	2121.6	0.9978887966163115	0.00050109095954023	0.6853611825959229	0.019360637543349605	0.31252761402038837	0.01893849929186793	1.6081769664015155	0.127624636011285	8.040884832007578	8.65929286100436
+popularity	rf_tuned	Random Forest · 03.07	F1-macro	1.0	5	2829	2830	2829.6	0.997698472380085	0.00029869066442923716	0.712010682123631	0.017966472872174198	0.28568779025645413	0.017900574267751813	2.3979007581991025	0.37683372064668486	11.989503790995514	12.780989281010989
+popularity	catboost	CatBoost · финальный	F1-macro	0.1	5	282	283	282.6	0.8324248585901308	0.03149492064709412	0.506229219071745	0.017273291474954225	0.3261956395183859	0.023429678996177247	1.6536853158002487	0.05575102515957306	8.268426579001243	8.359296379996522
+popularity	catboost	CatBoost · финальный	F1-macro	0.25	5	707	707	707.0	0.8309025846581127	0.014348431782182163	0.6150365367029113	0.02040437312442217	0.21586604795520153	0.014525789093210445	2.2792406997978105	0.09698029833437341	11.396203498989053	11.499857021000935
+popularity	catboost	CatBoost · финальный	F1-macro	0.5	5	1414	1415	1414.6	0.8349265684293743	0.01619784970866086	0.6798046777433271	0.017337425211966653	0.15512189068604715	0.025661545447882017	2.9655001877996257	0.12592148271978834	14.827500938998128	14.943714846995135
+popularity	catboost	CatBoost · финальный	F1-macro	0.75	5	2121	2122	2121.6	0.8277502991732512	0.00696793802531505	0.7065330722378431	0.016558132804310406	0.12121722693540801	0.019253473623293355	3.588488144398434	0.12697155870323185	17.94244072199217	18.077938563998032
+popularity	catboost	CatBoost · финальный	F1-macro	1.0	5	2829	2830	2829.6	0.826231964308062	0.006668136719846381	0.7318034199239442	0.015691015081099435	0.09442854438411771	0.018568324058992246	4.2723871946000145	0.12623527413130445	21.361935973000072	21.49769532700884

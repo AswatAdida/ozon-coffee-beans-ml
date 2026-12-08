@@ -1,0 +1,897 @@
+Источник: notebooks/03_02_preprocessing.ipynb
+
+========================================================================
+Ячейка 1
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+# 3.3. Предобработка признаков
+
+## 1. Загрузка данных и сохранённого разбиения
+
+Основной пример строим на эксперименте A. Из сохранённых назначений SKU берём train и validation. Эксперимент B используем для короткой проверки в конце. Test оставляем для итоговой оценки.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 2
+Тип: code
+Номер выполнения: 1
+--- Полное содержимое ячейки ---
+from pathlib import Path
+import sys
+
+from IPython.display import display
+import numpy as np
+import pandas as pd
+from scipy import sparse
+
+root = Path.cwd()
+if root.name == "notebooks":
+    root = root.parent
+assert Path(sys.prefix).resolve() == (root / ".venv").resolve(), "Требуется проектное .venv"
+sys.path.insert(0, str(root))
+
+from src.preprocessing import (
+    UNKNOWN_CATEGORY, categorical_features, make_linear_preprocessor, make_tree_preprocessor,
+    numeric_features, popularity_features, prepare_catboost, price_features,
+)
+
+data = pd.read_csv(root / "data/processed/coffee_beans_eda.csv").set_index("sku")
+
+def load_train_validation(filename):
+    split = pd.read_csv(root / "data/splits" / filename)
+    train = data.loc[split.loc[split["split"].eq("train"), "sku"]]
+    validation = data.loc[split.loc[split["split"].eq("validation"), "sku"]]
+    return train, validation
+
+train, validation = load_train_validation("random_split.csv")
+print(f"Эксперимент A · train: {len(train)}, validation: {len(validation)}.")
+--- Сохранённые выводы ---
+
+[Вывод 1: stream]
+Поток: stdout
+Эксперимент A · train: 3537, validation: 758.
+
+
+========================================================================
+Ячейка 3
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 2. Выбор целевых переменных и признаков
+
+Цель регрессии — цена упаковки `price`. Для классификации цель — `popularity_class`, класс текущей популярности по числу отзывов. Цена входит в признаки классификации при условии, что она известна на момент прогноза. В регрессии цена является самой целью.
+
+Число отзывов и производные от него признаки, включая уровень популярности, раскрывают класс. Рейтинг и число оценок тоже отражают отклик покупателей и могут дать модели сведения, недоступные в предполагаемый момент прогноза. Производные цены, включая цену за килограмм, исключены из признаков регрессии, поскольку содержат информацию о целевой цене.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 4
+Тип: code
+Номер выполнения: 2
+--- Полное содержимое ячейки ---
+feature_meanings = {
+    "weight_g_actual": "Масса упаковки, г",
+    "units_in_pack": "Количество упаковок в наборе",
+    "segment": "Весовой сегмент упаковки",
+    "brand": "Бренд",
+    "roast_group": "Группа степени обжарки",
+    "bean_composition": "Состав зёрен",
+    "arabica_percent": "Доля арабики, %",
+    "taste_group": "Группа вкусовых характеристик",
+    "origin_group": "Страна или группа происхождения зёрен",
+    "origin_countries_count": "Количество стран происхождения зёрен",
+    "manufacturer_country": "Страна производства",
+    "shelf_life_days": "Срок годности, дни",
+    "min_temperature": "Минимальная температура хранения, °C",
+    "max_temperature": "Максимальная температура хранения, °C",
+    "price": "Цена упаковки, ₽",
+}
+assert price_features == list(feature_meanings)[:-1]
+assert popularity_features == list(feature_meanings)
+targets = {"price": "price", "popularity": "popularity_class"}
+features_by_task = {"price": price_features, "popularity": popularity_features}
+assert all(targets[task] not in features for task, features in features_by_task.items())
+
+feature_table = pd.DataFrame({
+    "Смысл": pd.Series(feature_meanings),
+    "Тип": ["Числовой" if name in [*numeric_features, "price"] else "Категориальный"
+            for name in feature_meanings],
+    "Регрессия": [name in price_features for name in feature_meanings],
+    "Классификация": [name in popularity_features for name in feature_meanings],
+})
+display(feature_table.rename_axis("Признак"))
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Смысл</th>
+      <th>Тип</th>
+      <th>Регрессия</th>
+      <th>Классификация</th>
+    </tr>
+    <tr>
+      <th>Признак</th>
+      <th></th>
+      <th></th>
+      <th></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>weight_g_actual</th>
+      <td>Масса упаковки, г</td>
+      <td>Числовой</td>
+      <td>True</td>
+      <td>True</td>
+    </tr>
+    <tr>
+      <th>units_in_pack</th>
+      <td>Количество упаковок в наборе</td>
+      <td>Числовой</td>
+      <td>True</td>
+      <td>True</td>
+    </tr>
+    <tr>
+      <th>segment</th>
+      <td>Весовой сегмент упаковки</td>
+      <td>Категориальный</td>
+      <td>True</td>
+      <td>True</td>
+    </tr>
+    <tr>
+      <th>brand</th>
+      <td>Бренд</td>
+      <td>Категориальный</td>
+      <td>True</td>
+      <td>True</td>
+    </tr>
+    <tr>
+      <th>roast_group</th>
+      <td>Группа степени обжарки</td>
+      <td>Категориальный</td>
+      <td>True</td>
+      <td>True</td>
+    </tr>
+    <tr>
+      <th>bean_composition</th>
+      <td>Состав зёрен</td>
+      <td>Категориальный</td>
+      <td>True</td>
+      <td>True</td>
+    </tr>
+    <tr>
+      <th>arabica_percent</th>
+      <td>Доля арабики, %</td>
+      <td>Числовой</td>
+      <td>True</td>
+      <td>True</td>
+    </tr>
+    <tr>
+      <th>taste_group</th>
+      <td>Группа вкусовых характеристик</td>
+      <td>Категориальный</td>
+      <td>True</td>
+      <td>True</td>
+    </tr>
+    <tr>
+      <th>origin_group</th>
+      <td>Страна или группа происхождения зёрен</td>
+      <td>Категориальный</td>
+      <td>True</td>
+      <td>True</td>
+    </tr>
+    <tr>
+      <th>origin_countries_count</th>
+      <td>Количество стран происхождения зёрен</td>
+      <td>Числовой</td>
+      <td>True</td>
+      <td>True</td>
+    </tr>
+    <tr>
+      <th>manufacturer_country</th>
+      <td>Страна производства</td>
+      <td>Категориальный</td>
+      <td>True</td>
+      <td>True</td>
+    </tr>
+    <tr>
+      <th>shelf_life_days</th>
+      <td>Срок годности, дни</td>
+      <td>Числовой</td>
+      <td>True</td>
+      <td>True</td>
+    </tr>
+    <tr>
+      <th>min_temperature</th>
+      <td>Минимальная температура хранения, °C</td>
+      <td>Числовой</td>
+      <td>True</td>
+      <td>True</td>
+    </tr>
+    <tr>
+      <th>max_temperature</th>
+      <td>Максимальная температура хранения, °C</td>
+      <td>Числовой</td>
+      <td>True</td>
+      <td>True</td>
+    </tr>
+    <tr>
+      <th>price</th>
+      <td>Цена упаковки, ₽</td>
+      <td>Числовой</td>
+      <td>False</td>
+      <td>True</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+                                                        Смысл  ...  Классификация
+Признак                                                        ...
+weight_g_actual                             Масса упаковки, г  ...           True
+units_in_pack                    Количество упаковок в наборе  ...           True
+segment                              Весовой сегмент упаковки  ...           True
+brand                                                   Бренд  ...           True
+roast_group                            Группа степени обжарки  ...           True
+bean_composition                                 Состав зёрен  ...           True
+arabica_percent                               Доля арабики, %  ...           True
+taste_group                     Группа вкусовых характеристик  ...           True
+origin_group            Страна или группа происхождения зёрен  ...           True
+origin_countries_count   Количество стран происхождения зёрен  ...           True
+manufacturer_country                      Страна производства  ...           True
+shelf_life_days                            Срок годности, дни  ...           True
+min_temperature          Минимальная температура хранения, °C  ...           True
+max_temperature         Максимальная температура хранения, °C  ...           True
+price                                        Цена упаковки, ₽  ...           True
+
+[15 rows x 4 columns]
+
+========================================================================
+Ячейка 5
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 3. Предобработка числовых признаков
+
+`SimpleImputer(strategy="median", add_indicator=True)` заполняет пропуски медианой. Для каждого столбца с пропусками на train добавляется индикатор. Он равен 1, если исходное значение отсутствовало. В примере берём три карточки из train и показываем долю арабики до и после заполнения.
+
+Для линейной регрессии и логистической регрессии стандартизируем числовую ветку, включая индикаторы. Формула стандартизации `z = (x - mean) / std`. Сопоставимые масштабы помогают при оптимизации и регуляризации. Деревья разбивают значения по порогам и сохраняют порядок наблюдений при стандартизации, поэтому масштабирование им не требуется.
+
+Медиану, среднее и стандартное отклонение вычисляем только по train. К validation применяем уже обученное преобразование.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 6
+Тип: code
+Номер выполнения: 3
+--- Полное содержимое ячейки ---
+tree_example = make_tree_preprocessor("price").fit(train[price_features])
+imputer = tree_example.named_transformers_["numeric"].named_steps["impute"]
+
+column = "arabica_percent"
+sample = pd.concat([train[train[column].isna()].head(2), train[train[column].notna()].head(1)])
+imputed = pd.DataFrame(
+    imputer.transform(sample[numeric_features]),
+    columns=imputer.get_feature_names_out(),
+    index=sample.index,
+)
+display(pd.DataFrame({
+    "Арабика до, %": sample[column],
+    "Арабика после, %": imputed[column],
+    "Был пропуск": imputed[f"missingindicator_{column}"].astype(int),
+}))
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Арабика до, %</th>
+      <th>Арабика после, %</th>
+      <th>Был пропуск</th>
+    </tr>
+    <tr>
+      <th>sku</th>
+      <th></th>
+      <th></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>33069286</th>
+      <td>NaN</td>
+      <td>100.0</td>
+      <td>1</td>
+    </tr>
+    <tr>
+      <th>138355209</th>
+      <td>NaN</td>
+      <td>100.0</td>
+      <td>1</td>
+    </tr>
+    <tr>
+      <th>31871179</th>
+      <td>100.0</td>
+      <td>100.0</td>
+      <td>0</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+           Арабика до, %  Арабика после, %  Был пропуск
+sku
+33069286             NaN             100.0            1
+138355209            NaN             100.0            1
+31871179           100.0             100.0            0
+
+========================================================================
+Ячейка 7
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 4. Предобработка категориальных признаков
+
+Заполняем пропуски значением `Unknown`. Затем `OneHotEncoder` создаёт столбец для каждой категории, встречавшейся на train. Храним результат в разреженном представлении. Ниже показаны только три столбца бренда для нескольких карточек.
+
+При `handle_unknown="ignore"` новый бренд на validation даёт нули во всём блоке бренда. Для пропуска используется собственный столбец `Unknown`, который есть в словаре, поскольку на train встречались пропуски.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 8
+Тип: code
+Номер выполнения: 4
+--- Полное содержимое ячейки ---
+category_pipe = tree_example.named_transformers_["categorical"]
+known_examples = train[train["brand"].notna()].drop_duplicates("brand").head(2)
+new_brand = validation["brand"].notna() & ~validation["brand"].isin(train["brand"].dropna())
+brand_sample = pd.concat([
+    known_examples,
+    validation.loc[validation["brand"].isna()].head(1),
+    validation.loc[new_brand].head(1),
+])
+brand_columns = [f"brand_{brand}" for brand in [*known_examples["brand"], UNKNOWN_CATEGORY]]
+category_names = pd.Index(category_pipe.get_feature_names_out())
+encoded = category_pipe.transform(brand_sample[categorical_features])
+brand_example = pd.DataFrame(
+    encoded[:, category_names.get_indexer(brand_columns)].toarray(),
+    columns=brand_columns,
+    index=brand_sample.index,
+)
+display(brand_sample[["brand"]].join(brand_example.astype(int)))
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>brand</th>
+      <th>brand_Московская кофейня на паяхъ</th>
+      <th>brand_Kimbo</th>
+      <th>brand_Unknown</th>
+    </tr>
+    <tr>
+      <th>sku</th>
+      <th></th>
+      <th></th>
+      <th></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>31871179</th>
+      <td>Московская кофейня на паяхъ</td>
+      <td>1</td>
+      <td>0</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>32208538</th>
+      <td>Kimbo</td>
+      <td>0</td>
+      <td>1</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>650687181</th>
+      <td>NaN</td>
+      <td>0</td>
+      <td>0</td>
+      <td>1</td>
+    </tr>
+    <tr>
+      <th>149455908</th>
+      <td>Costadoro</td>
+      <td>0</td>
+      <td>0</td>
+      <td>0</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+                                 brand  ...  brand_Unknown
+sku                                     ...
+31871179   Московская кофейня на паяхъ  ...              0
+32208538                         Kimbo  ...              0
+650687181                          NaN  ...              1
+149455908                    Costadoro  ...              0
+
+[4 rows x 4 columns]
+
+========================================================================
+Ячейка 9
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 5. Объединение преобразований для классических моделей
+
+`ColumnTransformer` строит две ветки и объединяет их выходы. Внутри каждой ветки `Pipeline` задаёт порядок шагов. В линейной ветке добавляется стандартизация после импутации. Категориальная ветка общая для линейных и древесных моделей.
+
+При кросс-валидации предобработку и модель включают в один Pipeline. Тогда медианы, параметры стандартизации и словарь категорий вычисляются внутри обучающей части каждого фолда.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 10
+Тип: code
+Номер выполнения: 5
+--- Полное содержимое ячейки ---
+linear_example = make_linear_preprocessor("price")
+display(pd.DataFrame(
+    {
+        name: {branch: " → ".join(pipe.named_steps)
+               for branch, pipe, _ in transformer.transformers}
+        for name, transformer in [
+            ("Линейные модели", linear_example),
+            ("Древесные модели", tree_example),
+        ]
+    }
+).rename(index={"numeric": "Числовые признаки", "categorical": "Категориальные признаки"}))
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Линейные модели</th>
+      <th>Древесные модели</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>Числовые признаки</th>
+      <td>impute → scale</td>
+      <td>impute</td>
+    </tr>
+    <tr>
+      <th>Категориальные признаки</th>
+      <td>as_object → impute → encode</td>
+      <td>as_object → impute → encode</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+                                     Линейные модели             Древесные модели
+Числовые признаки                     impute → scale                       impute
+Категориальные признаки  as_object → impute → encode  as_object → impute → encode
+
+========================================================================
+Ячейка 11
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 6. Предобработка для CatBoost
+
+CatBoost использовался в семинарских материалах. Для него сохраняем числовые NaN, приводим категории к строкам и заполняем категориальные пропуски значением `Unknown`. One-Hot Encoding и масштабирование в этой ветке отсутствуют. Незнакомый бренд передаётся как строка с исходным названием.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 12
+Тип: code
+Номер выполнения: 6
+--- Полное содержимое ячейки ---
+example_columns = ["arabica_percent", "brand"]
+cat_sample = pd.concat([sample.head(1), brand_sample.tail(2)])
+display(pd.concat({
+    "До": cat_sample[example_columns],
+    "Для CatBoost": prepare_catboost(cat_sample, "price")[example_columns],
+}, axis=1))
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead tr th {
+        text-align: left;
+    }
+
+    .dataframe thead tr:last-of-type th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr>
+      <th></th>
+      <th colspan="2" halign="left">До</th>
+      <th colspan="2" halign="left">Для CatBoost</th>
+    </tr>
+    <tr>
+      <th></th>
+      <th>arabica_percent</th>
+      <th>brand</th>
+      <th>arabica_percent</th>
+      <th>brand</th>
+    </tr>
+    <tr>
+      <th>sku</th>
+      <th></th>
+      <th></th>
+      <th></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>33069286</th>
+      <td>NaN</td>
+      <td>Jardin</td>
+      <td>NaN</td>
+      <td>Jardin</td>
+    </tr>
+    <tr>
+      <th>650687181</th>
+      <td>100.0</td>
+      <td>NaN</td>
+      <td>100.0</td>
+      <td>Unknown</td>
+    </tr>
+    <tr>
+      <th>149455908</th>
+      <td>70.0</td>
+      <td>Costadoro</td>
+      <td>70.0</td>
+      <td>Costadoro</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+                       До               Для CatBoost
+          arabica_percent      brand arabica_percent      brand
+sku
+33069286              NaN     Jardin             NaN     Jardin
+650687181           100.0        NaN           100.0    Unknown
+149455908            70.0  Costadoro            70.0  Costadoro
+
+========================================================================
+Ячейка 13
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 7. Проверка результатов и выводы
+
+Для каждой задачи обучаем преобразователи на train своего эксперимента. Проверяем число строк и столбцов, конечность значений для классических моделей и нулевой блок бренда для неизвестных категорий. Для CatBoost проверяем порядок столбцов, сохранение числовых пропусков и заполнение категориальных.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 14
+Тип: code
+Номер выполнения: 7
+--- Полное содержимое ячейки ---
+train_b, validation_b = load_train_validation("grouped_split.csv")
+results = {}
+shape_rows = []
+for experiment, (fit_data, validation_data) in {
+    "A": (train, validation), "B": (train_b, validation_b),
+}.items():
+    assert (len(fit_data), len(validation_data)) == (3537, 758)
+    assert fit_data.index.intersection(validation_data.index).empty
+    unseen = validation_data["brand"].notna() & ~validation_data["brand"].isin(fit_data["brand"].dropna())
+    assert unseen.any()
+
+    for task, features in features_by_task.items():
+        x_train = fit_data[features]
+        x_validation = validation_data[features]
+        matrices = {}
+        for name, factory in [
+            ("Линейная", make_linear_preprocessor), ("Древесная", make_tree_preprocessor),
+        ]:
+            transformer = factory(task)
+            fit_matrix = transformer.fit_transform(x_train)
+            val_matrix = transformer.transform(x_validation)
+            names = transformer.get_feature_names_out()
+            for matrix, original in [(fit_matrix, x_train), (val_matrix, x_validation)]:
+                assert matrix.shape == (len(original), len(names))
+                entries = matrix.data if sparse.issparse(matrix) else matrix
+                assert np.isfinite(entries).all()
+            brand_mask = pd.Index(names).str.startswith("categorical__brand_")
+            brand_block = val_matrix[unseen.to_numpy()][:, brand_mask]
+            assert brand_block.sum() == 0
+            matrices[name] = (fit_matrix, val_matrix, names)
+
+        cat_train = prepare_catboost(x_train, task)
+        cat_validation = prepare_catboost(x_validation, task)
+        for prepared, original in [(cat_train, x_train), (cat_validation, x_validation)]:
+            assert prepared.shape == original.shape and prepared.columns.tolist() == features
+            assert prepared[numeric_features].isna().equals(original[numeric_features].isna())
+            assert prepared[categorical_features].notna().all().all()
+        matrices["CatBoost"] = (cat_train, cat_validation, cat_train.columns)
+
+        for name, (fit_matrix, val_matrix, names) in matrices.items():
+            shape_rows.append({
+                "Эксперимент": experiment, "Цель": targets[task], "Обработка": name,
+                "Train до": x_train.shape, "Validation до": x_validation.shape,
+                "Train после": fit_matrix.shape, "Validation после": val_matrix.shape,
+            })
+            results[experiment, task, name] = (fit_matrix, val_matrix, names)
+
+summary = pd.DataFrame(shape_rows)
+display(summary)
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Эксперимент</th>
+      <th>Цель</th>
+      <th>Обработка</th>
+      <th>Train до</th>
+      <th>Validation до</th>
+      <th>Train после</th>
+      <th>Validation после</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>A</td>
+      <td>price</td>
+      <td>Линейная</td>
+      <td>(3537, 14)</td>
+      <td>(758, 14)</td>
+      <td>(3537, 476)</td>
+      <td>(758, 476)</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>A</td>
+      <td>price</td>
+      <td>Древесная</td>
+      <td>(3537, 14)</td>
+      <td>(758, 14)</td>
+      <td>(3537, 476)</td>
+      <td>(758, 476)</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>A</td>
+      <td>price</td>
+      <td>CatBoost</td>
+      <td>(3537, 14)</td>
+      <td>(758, 14)</td>
+      <td>(3537, 14)</td>
+      <td>(758, 14)</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>A</td>
+      <td>popularity_class</td>
+      <td>Линейная</td>
+      <td>(3537, 15)</td>
+      <td>(758, 15)</td>
+      <td>(3537, 477)</td>
+      <td>(758, 477)</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>A</td>
+      <td>popularity_class</td>
+      <td>Древесная</td>
+      <td>(3537, 15)</td>
+      <td>(758, 15)</td>
+      <td>(3537, 477)</td>
+      <td>(758, 477)</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>A</td>
+      <td>popularity_class</td>
+      <td>CatBoost</td>
+      <td>(3537, 15)</td>
+      <td>(758, 15)</td>
+      <td>(3537, 15)</td>
+      <td>(758, 15)</td>
+    </tr>
+    <tr>
+      <th>6</th>
+      <td>B</td>
+      <td>price</td>
+      <td>Линейная</td>
+      <td>(3537, 14)</td>
+      <td>(758, 14)</td>
+      <td>(3537, 475)</td>
+      <td>(758, 475)</td>
+    </tr>
+    <tr>
+      <th>7</th>
+      <td>B</td>
+      <td>price</td>
+      <td>Древесная</td>
+      <td>(3537, 14)</td>
+      <td>(758, 14)</td>
+      <td>(3537, 475)</td>
+      <td>(758, 475)</td>
+    </tr>
+    <tr>
+      <th>8</th>
+      <td>B</td>
+      <td>price</td>
+      <td>CatBoost</td>
+      <td>(3537, 14)</td>
+      <td>(758, 14)</td>
+      <td>(3537, 14)</td>
+      <td>(758, 14)</td>
+    </tr>
+    <tr>
+      <th>9</th>
+      <td>B</td>
+      <td>popularity_class</td>
+      <td>Линейная</td>
+      <td>(3537, 15)</td>
+      <td>(758, 15)</td>
+      <td>(3537, 476)</td>
+      <td>(758, 476)</td>
+    </tr>
+    <tr>
+      <th>10</th>
+      <td>B</td>
+      <td>popularity_class</td>
+      <td>Древесная</td>
+      <td>(3537, 15)</td>
+      <td>(758, 15)</td>
+      <td>(3537, 476)</td>
+      <td>(758, 476)</td>
+    </tr>
+    <tr>
+      <th>11</th>
+      <td>B</td>
+      <td>popularity_class</td>
+      <td>CatBoost</td>
+      <td>(3537, 15)</td>
+      <td>(758, 15)</td>
+      <td>(3537, 15)</td>
+      <td>(758, 15)</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+   Эксперимент              Цель  ...  Train после Validation после
+0            A             price  ...  (3537, 476)       (758, 476)
+1            A             price  ...  (3537, 476)       (758, 476)
+2            A             price  ...   (3537, 14)        (758, 14)
+3            A  popularity_class  ...  (3537, 477)       (758, 477)
+4            A  popularity_class  ...  (3537, 477)       (758, 477)
+5            A  popularity_class  ...   (3537, 15)        (758, 15)
+6            B             price  ...  (3537, 475)       (758, 475)
+7            B             price  ...  (3537, 475)       (758, 475)
+8            B             price  ...   (3537, 14)        (758, 14)
+9            B  popularity_class  ...  (3537, 476)       (758, 476)
+10           B  popularity_class  ...  (3537, 476)       (758, 476)
+11           B  popularity_class  ...   (3537, 15)        (758, 15)
+
+[12 rows x 7 columns]
+
+========================================================================
+Ячейка 15
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+В обоих экспериментах число строк осталось прежним. Линейная и древесная ветки дали одинаковое число столбцов внутри каждой задачи. В A классические преобразования дали 476 столбцов для регрессии и 477 для классификации. В B получилось 475 и 476 столбцов соответственно. Словарь категорий строится по train своего эксперимента. CatBoost сохранил 14 и 15 столбцов соответственно и оставил числовые пропуски на исходных местах.
+--- Сохранённые выводы ---
+(нет)
