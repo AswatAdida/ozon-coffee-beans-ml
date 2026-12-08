@@ -1,0 +1,58 @@
+task,model,stage,metric,original,tuned,delta_tuned_minus_original,relative_change_pct,source
+regression,Random Forest · raw,CV,cv_mape_pct,15.197272989121377,15.068218282905557,-0.12905470621582005,-0.8491964730001292,reports/price_regression_tuning_validation.csv
+regression,Random Forest · raw,CV,train_mape_pct,7.10117249102037,7.071578662568598,-0.029593828451772275,-0.416745664032165,reports/price_regression_tuning_validation.csv
+regression,Random Forest · raw,CV,gap_pp,8.096100498101006,7.996639620336959,-0.09946087776404688,-1.2285034972994233,reports/price_regression_tuning_validation.csv
+regression,Random Forest · raw,validation,mape_pct,13.237856116928162,13.200851998366833,-0.037004118561329236,-0.2795325635395713,reports/price_regression_tuning_validation.csv
+regression,Random Forest · raw,validation,mae_rub,273.7606224927958,273.39108318214954,-0.3695393106462461,-0.13498629104555415,reports/price_regression_tuning_validation.csv
+regression,Random Forest · raw,validation,rmse_rub,504.0436481872987,502.0237752230035,-2.019872964295189,-0.40073374033365855,reports/price_regression_tuning_validation.csv
+regression,Random Forest · raw,validation,r2,0.7771452974268096,0.7789278266284339,0.00178252920162425,0.22936884615095107,reports/price_regression_tuning_validation.csv
+regression,Random Forest · raw,test,test_mape_pct,13.409656387379387,13.385809117281564,-0.02384727009782317,-0.17783654859543777,reports/price_regression_final_metrics.csv
+regression,Random Forest · raw,test,test_mae_rub,306.1558266473487,305.68524837502173,-0.4705782723269749,-0.1537054765477383,reports/price_regression_final_metrics.csv
+regression,Random Forest · raw,test,test_rmse_rub,953.2242959236518,955.1878605180982,1.9635645944464386,0.20599187440389263,reports/price_regression_final_metrics.csv
+regression,Random Forest · raw,test,test_r2,0.6198675729914422,0.6182998761655074,-0.0015676968259348278,-0.25290834595028433,reports/price_regression_final_metrics.csv
+regression,Random Forest · log1p,CV,cv_mape_pct,14.578160316118554,14.515191940836253,-0.06296837528230093,-0.43193636176904315,reports/price_regression_tuning_validation.csv
+regression,Random Forest · log1p,CV,train_mape_pct,6.879228352709722,6.866995005815244,-0.012233346894478636,-0.17783021971730203,reports/price_regression_tuning_validation.csv
+regression,Random Forest · log1p,CV,gap_pp,7.698931963408832,7.6481969350210095,-0.05073502838782229,-0.6589878781752281,reports/price_regression_tuning_validation.csv
+regression,Random Forest · log1p,validation,mape_pct,13.077624327110998,13.148620411082495,0.07099608397149737,0.5428821183088782,reports/price_regression_tuning_validation.csv
+regression,Random Forest · log1p,validation,mae_rub,285.72530318046586,285.88629730695015,0.16099412648429734,0.056345771512791944,reports/price_regression_tuning_validation.csv
+regression,Random Forest · log1p,validation,rmse_rub,550.7929969964073,547.5998477197923,-3.1931492766150313,-0.5797367239648945,reports/price_regression_tuning_validation.csv
+regression,Random Forest · log1p,validation,r2,0.7338893045651385,0.7369658435821941,0.003076539017055624,0.419210226653815,reports/price_regression_tuning_validation.csv
+regression,Random Forest · log1p,test,test_mape_pct,12.906364188648498,12.879312561656825,-0.02705162699167296,-0.2095991295167822,reports/price_regression_final_metrics.csv
+regression,Random Forest · log1p,test,test_mae_rub,308.84564038918415,307.8085622897585,-1.037078099425628,-0.33579172369691856,reports/price_regression_final_metrics.csv
+regression,Random Forest · log1p,test,test_rmse_rub,981.1747319045206,980.5017732544705,-0.6729586500500773,-0.0685870343138396,reports/price_regression_final_metrics.csv
+regression,Random Forest · log1p,test,test_r2,0.5972482624063677,0.5978005438895753,0.0005522814832075174,0.0924710071122392,reports/price_regression_final_metrics.csv
+regression,CatBoost · log1p,CV,cv_mape_pct,16.687872755244868,16.196911236058263,-0.49096151918660524,-2.942025783557703,reports/price_regression_tuning_validation.csv
+regression,CatBoost · log1p,CV,train_mape_pct,14.008007219307752,12.35314872452239,-1.654858494785362,-11.813661064540355,reports/price_regression_tuning_validation.csv
+regression,CatBoost · log1p,CV,gap_pp,2.6798655359371164,3.843762511535873,1.1638969755987567,43.43117070580021,reports/price_regression_tuning_validation.csv
+regression,CatBoost · log1p,validation,mape_pct,15.208961174407925,15.028117263229701,-0.18084391117822385,-1.189061561170459,reports/price_regression_tuning_validation.csv
+regression,CatBoost · log1p,validation,mae_rub,311.9869458397563,311.0293584336623,-0.9575874060939782,-0.3069318825236416,reports/price_regression_tuning_validation.csv
+regression,CatBoost · log1p,validation,rmse_rub,571.6987311053327,576.6212560266731,4.922524921340369,0.8610347816975331,reports/price_regression_tuning_validation.csv
+regression,CatBoost · log1p,validation,r2,0.7133051003408739,0.7083467597218995,-0.004958340618974377,-0.6951219915019377,reports/price_regression_tuning_validation.csv
+regression,CatBoost · log1p,test,test_mape_pct,15.511513788515327,14.864206448795555,-0.647307339719772,-4.173076519449934,reports/price_regression_final_metrics.csv
+regression,CatBoost · log1p,test,test_mae_rub,347.9608110133239,338.70320342745384,-9.257607585870062,-2.660531672779546,reports/price_regression_final_metrics.csv
+regression,CatBoost · log1p,test,test_rmse_rub,979.0296083299373,976.7065526072132,-2.3230557227241206,-0.23728145736949363,reports/price_regression_final_metrics.csv
+regression,CatBoost · log1p,test,test_r2,0.5990073941854624,0.6009080986952854,0.001900704509822937,0.3173090229391138,reports/price_regression_final_metrics.csv
+classification,Random Forest,CV,cv_f1,0.708329274207067,0.712010682123631,0.0036814079165639058,0.5197311547916786,reports/popularity_classification_tuning_validation.csv
+classification,Random Forest,CV,train_f1,0.9976984429721367,0.9976984723800852,2.9407948520798755e-08,2.9475788729500952e-06,reports/popularity_classification_tuning_validation.csv
+classification,Random Forest,CV,gap,0.2893691687650697,0.2856877902564543,-0.003681378508615385,-1.2722082744081793,reports/popularity_classification_tuning_validation.csv
+classification,Random Forest,validation,validation_f1,0.7060495096407993,0.7047696064101905,-0.001279903230608781,-0.18127669704918117,reports/popularity_classification_tuning_validation.csv
+classification,Random Forest,validation,accuracy,0.7018469656992085,0.7005277044854882,-0.0013192612137202797,-0.18796992481202482,reports/popularity_classification_tuning_validation.csv
+classification,Random Forest,validation,precision_macro,0.7116873930407712,0.7128187540094844,0.0011313609687131354,0.15896880846508432,reports/popularity_classification_tuning_validation.csv
+classification,Random Forest,validation,recall_macro,0.7020158319396803,0.6989612454226964,-0.0030545865169838704,-0.43511647145392746,reports/popularity_classification_tuning_validation.csv
+classification,Random Forest,test,test_f1_macro,0.7591135024568556,0.7641558685098928,0.005042366053037206,0.6642440210479316,reports/popularity_classification_final_metrics.csv
+classification,Random Forest,test,test_accuracy,0.7572559366754618,0.762532981530343,0.00527704485488123,0.696864111498253,reports/popularity_classification_final_metrics.csv
+classification,Random Forest,test,test_precision_macro,0.760906824352548,0.7669177432155918,0.006010918863043835,0.7899677950921912,reports/popularity_classification_final_metrics.csv
+classification,Random Forest,test,test_recall_macro,0.7581036159892951,0.7621204692010657,0.004016853211770588,0.529855434936655,reports/popularity_classification_final_metrics.csv
+classification,Random Forest,test,test_roc_auc_ovr_macro,0.9226288635681174,0.9228049116440331,0.00017604807591575788,0.019081136832736895,reports/popularity_classification_final_metrics.csv
+classification,CatBoost,CV,cv_f1,0.7258554890764364,0.731803419923944,0.005947930847507665,0.8194373311243661,reports/popularity_classification_tuning_validation.csv
+classification,CatBoost,CV,train_f1,0.8523977496784039,0.826231964308062,-0.026165785370341865,-3.0696685180379464,reports/popularity_classification_tuning_validation.csv
+classification,CatBoost,CV,gap,0.1265422606019675,0.09442854438411796,-0.03211371621784953,-25.3778587999638,reports/popularity_classification_tuning_validation.csv
+classification,CatBoost,validation,validation_f1,0.726277912639149,0.7180291104431324,-0.008248802196016536,-1.135763879427647,reports/popularity_classification_tuning_validation.csv
+classification,CatBoost,validation,accuracy,0.7255936675461742,0.7137203166226913,-0.01187335092348285,-1.6363636363636365,reports/popularity_classification_tuning_validation.csv
+classification,CatBoost,validation,precision_macro,0.7267610838766447,0.7196159836747327,-0.007145100201912058,-0.9831429283195929,reports/popularity_classification_tuning_validation.csv
+classification,CatBoost,validation,recall_macro,0.7260476788492897,0.7170656059990066,-0.008982072850283074,-1.2371188713830377,reports/popularity_classification_tuning_validation.csv
+classification,CatBoost,test,test_f1_macro,0.7815636423197094,0.7644146452135029,-0.017148997106206543,-2.194190745018242,reports/popularity_classification_final_metrics.csv
+classification,CatBoost,test,test_accuracy,0.7783641160949868,0.762532981530343,-0.0158311345646438,-2.033898305084746,reports/popularity_classification_final_metrics.csv
+classification,CatBoost,test,test_precision_macro,0.7800847331241153,0.7622672627576613,-0.01781747036645398,-2.2840429519877725,reports/popularity_classification_final_metrics.csv
+classification,CatBoost,test,test_recall_macro,0.7843421174963505,0.7675678093051509,-0.016774308191199627,-2.138646875771997,reports/popularity_classification_final_metrics.csv
+classification,CatBoost,test,test_roc_auc_ovr_macro,0.940524467878112,0.9356589737754997,-0.004865494102612278,-0.5173171213279723,reports/popularity_classification_final_metrics.csv

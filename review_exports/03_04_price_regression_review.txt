@@ -1,0 +1,1567 @@
+Источник: notebooks/03_04_price_regression.ipynb
+
+========================================================================
+Ячейка 1
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+# 3.5. Регрессия цены упаковки
+
+## 1. Постановка задачи и загрузка данных
+
+Предсказываем цену упаковки кофе по 14 признакам. Используем train и validation эксперимента A. Дополнительные эксперименты показывают свойства моделей. Заранее выбранная итоговая модель сохраняется.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 2
+Тип: code
+Номер выполнения: 1
+--- Полное содержимое ячейки ---
+from pathlib import Path
+import sys
+import warnings
+
+from IPython.display import display
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from catboost import CatBoostRegressor
+from sklearn.base import clone
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import Lasso, LinearRegression, Ridge
+from sklearn.metrics import (
+    mean_absolute_error,
+    mean_absolute_percentage_error,
+    r2_score,
+    root_mean_squared_error,
+)
+from sklearn.model_selection import KFold
+from sklearn.pipeline import Pipeline
+from sklearn.tree import DecisionTreeRegressor, plot_tree
+
+root = Path.cwd()
+if root.name == "notebooks":
+    root = root.parent
+assert Path(sys.prefix).resolve() == (root / ".venv").resolve(), "Требуется проектное .venv"
+assert sys.version_info[:3] == (3, 14, 4)
+sys.path.insert(0, str(root))
+
+from src.preprocessing import (
+    categorical_features,
+    make_linear_preprocessor,
+    make_tree_preprocessor,
+    prepare_catboost,
+    price_features,
+)
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 3
+Тип: code
+Номер выполнения: 2
+--- Полное содержимое ячейки ---
+data = pd.read_csv(root / "data/processed/coffee_beans_eda.csv").set_index("sku")
+assignments = pd.read_csv(root / "data/splits/random_split.csv")
+assignments = assignments.loc[assignments["split"].isin(["train", "validation"])]
+assert assignments["sku"].is_unique
+
+train = data.loc[assignments.loc[assignments["split"].eq("train"), "sku"]]
+validation = data.loc[assignments.loc[assignments["split"].eq("validation"), "sku"]]
+assert (len(train), len(validation)) == (3537, 758)
+assert train.index.is_unique and validation.index.is_unique
+assert len(price_features) == 14 and "price" not in price_features
+
+X_train, X_val = train[price_features], validation[price_features]
+y_train, y_val = train["price"], validation["price"]
+assert all(np.isfinite(y).all() and y.gt(0).all() for y in (y_train, y_val))
+y_train_log = np.log1p(y_train)
+print(f"Train: {X_train.shape}, validation: {X_val.shape}. Python {sys.version.split()[0]}.")
+--- Сохранённые выводы ---
+
+[Вывод 1: stream]
+Поток: stdout
+Train: (3537, 14), validation: (758, 14). Python 3.14.4.
+
+
+========================================================================
+Ячейка 4
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 2. Математические модели и функции потерь
+
+Линейная модель предсказывает $\hat t=b+x^\top w$. Линейная регрессия минимизирует $\mathrm{MSE}=n^{-1}\sum_i(t_i-\hat t_i)^2$. В scikit-learn функции потерь имеют вид
+
+$$
+J_{\mathrm{Ridge}}(b,w)=\sum_{i=1}^{n}(t_i-b-x_i^\top w)^2+\alpha\|w\|_2^2,
+\qquad
+J_{\mathrm{Lasso}}(b,w)=\frac{1}{2n}\sum_{i=1}^{n}(t_i-b-x_i^\top w)^2+\alpha\|w\|_1.
+$$
+
+Свободный член $b$ не штрафуется. Ridge использует сумму квадратов, Lasso делит её на $2n$. Поэтому одинаковые значения $\alpha$ у этих моделей задают разное соотношение ошибки и штрафа. При увеличении $\alpha$ L2 сжимает коэффициенты, а L1 может обнулять их.
+
+Критерий дерева **squared_error** выбирает ветвление с наибольшим уменьшением взвешенной MSE дочерних узлов. Прогноз листа равен среднему значению цели. Random Forest усредняет прогнозы деревьев, $\hat t(x)=T^{-1}\sum_{j=1}^T h_j(x)$. В бустинге деревья добавляются последовательно: каждое корректирует текущий прогноз в направлении уменьшения функции потерь.
+
+Функция потерь определяет обучение модели, критерий дерева — выбор ветвлений, скоринг CV — сравнение на отложенных фолдах. В основном сравнении обучаемся на **log1p(price)**. Через **expm1** возвращаем прогнозы в рубли и ограничиваем снизу нулём. По ценам в рублях считаем MAPE, WAPE, MAE, RMSE и R². Основной скоринг — MAPE. WAPE равна сумме абсолютных ошибок, делённой на сумму фактических цен, в процентах.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 5
+Тип: code
+Номер выполнения: 3
+--- Полное содержимое ячейки ---
+models = {
+    "LinearRegression": Pipeline([
+        ("preprocessing", make_linear_preprocessor("price")),
+        ("model", LinearRegression()),
+    ]),
+    "Ridge": Pipeline([
+        ("preprocessing", make_linear_preprocessor("price")),
+        ("model", Ridge(alpha=1.0)),
+    ]),
+    "Lasso": Pipeline([
+        ("preprocessing", make_linear_preprocessor("price")),
+        ("model", Lasso(alpha=1.0)),
+    ]),
+    "DecisionTreeRegressor": Pipeline([
+        ("preprocessing", make_tree_preprocessor("price")),
+        ("model", DecisionTreeRegressor(random_state=42)),
+    ]),
+    "RandomForestRegressor": Pipeline([
+        ("preprocessing", make_tree_preprocessor("price")),
+        ("model", RandomForestRegressor(n_estimators=100, random_state=42)),
+    ]),
+    "CatBoostRegressor": CatBoostRegressor(
+        random_seed=42, verbose=False, thread_count=4, allow_writing_files=False,
+    ),
+}
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 6
+Тип: code
+Номер выполнения: 4
+--- Полное содержимое ячейки ---
+warning_rows = []
+
+def fit_model(estimator, features, target, stage):
+    model = clone(estimator)
+    with warnings.catch_warnings(record=True) as caught:
+        warnings.simplefilter("always")
+        if isinstance(model, CatBoostRegressor):
+            model.fit(prepare_catboost(features, "price"), target, cat_features=categorical_features)
+        else:
+            model.fit(features, target)
+    for warning in caught:
+        warning_rows.append({
+            "Этап": stage, "Тип": warning.category.__name__, "Сообщение": str(warning.message),
+        })
+    return model
+
+def predict_price(model, features, *, log_target=True):
+    inputs = prepare_catboost(features, "price") if isinstance(model, CatBoostRegressor) else features
+    prediction = model.predict(inputs)
+    if log_target:
+        prediction = np.expm1(prediction)
+    prediction = prediction.clip(min=0)
+    assert np.isfinite(prediction).all()
+    return prediction
+
+def measure(actual, prediction):
+    scores = {
+        "mape_pct": 100 * mean_absolute_percentage_error(actual, prediction),
+        "mae_rub": mean_absolute_error(actual, prediction),
+        "rmse_rub": root_mean_squared_error(actual, prediction),
+        "r2": r2_score(actual, prediction),
+        "wape_pct": 100 * np.abs(actual - prediction).sum() / np.abs(actual).sum(),
+    }
+    assert np.isfinite(list(scores.values())).all()
+    return scores
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 7
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 3. Сравнение исходных моделей с помощью кросс-валидации
+
+Делим train на пять фолдов. Pipeline обучает предобработку на обучающей части каждого фолда. Для CatBoost используем нативную обработку категорий. Стандартное отклонение вычисляем по пяти фолдам с ddof=0.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 8
+Тип: code
+Номер выполнения: 5
+--- Полное содержимое ячейки ---
+folds = list(KFold(n_splits=5, shuffle=True, random_state=42).split(X_train))
+fold_rows = []
+for fold, (fit_idx, eval_idx) in enumerate(folds, start=1):
+    for name, estimator in models.items():
+        fitted = fit_model(estimator, X_train.iloc[fit_idx], y_train_log.iloc[fit_idx], f"{name}, фолд {fold}")
+        prediction = predict_price(fitted, X_train.iloc[eval_idx])
+        fold_rows.append({"model": name, "fold": fold, **measure(y_train.iloc[eval_idx], prediction)})
+
+metric_columns = ["mape_pct", "mae_rub", "rmse_rub", "r2", "wape_pct"]
+fold_scores = pd.DataFrame(fold_rows)
+cv_metrics = fold_scores.groupby("model")[metric_columns].agg(["mean", lambda x: x.std(ddof=0)])
+cv_metrics.columns = [f"{metric}_{'mean' if stat == 'mean' else 'std'}"
+                      for metric, stat in cv_metrics.columns]
+cv_metrics = cv_metrics.sort_values("mape_pct_mean").reset_index()
+display(cv_metrics.round(4))
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>model</th>
+      <th>mape_pct_mean</th>
+      <th>mape_pct_std</th>
+      <th>mae_rub_mean</th>
+      <th>mae_rub_std</th>
+      <th>rmse_rub_mean</th>
+      <th>rmse_rub_std</th>
+      <th>r2_mean</th>
+      <th>r2_std</th>
+      <th>wape_pct_mean</th>
+      <th>wape_pct_std</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>RandomForestRegressor</td>
+      <td>14.5782</td>
+      <td>0.4007</td>
+      <td>346.1046</td>
+      <td>35.6468</td>
+      <td>1028.1982</td>
+      <td>577.2542</td>
+      <td>0.6840</td>
+      <td>0.1547</td>
+      <td>16.7860</td>
+      <td>1.3547</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>CatBoostRegressor</td>
+      <td>16.6879</td>
+      <td>0.3207</td>
+      <td>388.8044</td>
+      <td>36.9446</td>
+      <td>1084.2980</td>
+      <td>612.2083</td>
+      <td>0.6493</td>
+      <td>0.1723</td>
+      <td>18.8615</td>
+      <td>1.3728</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>DecisionTreeRegressor</td>
+      <td>17.7515</td>
+      <td>0.6565</td>
+      <td>398.1585</td>
+      <td>40.4447</td>
+      <td>1074.6222</td>
+      <td>399.0084</td>
+      <td>0.6394</td>
+      <td>0.0533</td>
+      <td>19.3094</td>
+      <td>1.5124</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>Ridge</td>
+      <td>28.8777</td>
+      <td>0.5659</td>
+      <td>798.3262</td>
+      <td>95.8847</td>
+      <td>4933.2989</td>
+      <td>650.3048</td>
+      <td>-8.6892</td>
+      <td>4.5751</td>
+      <td>38.7434</td>
+      <td>4.1214</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>LinearRegression</td>
+      <td>28.9854</td>
+      <td>0.7305</td>
+      <td>804.5456</td>
+      <td>119.2614</td>
+      <td>4827.6932</td>
+      <td>1145.0313</td>
+      <td>-8.4561</td>
+      <td>5.5763</td>
+      <td>39.0110</td>
+      <td>5.1527</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>Lasso</td>
+      <td>45.3341</td>
+      <td>0.7580</td>
+      <td>822.4796</td>
+      <td>49.6078</td>
+      <td>1793.2775</td>
+      <td>518.2360</td>
+      <td>-0.0373</td>
+      <td>0.0166</td>
+      <td>39.9249</td>
+      <td>1.3058</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+                   model  mape_pct_mean  ...  wape_pct_mean  wape_pct_std
+0  RandomForestRegressor        14.5782  ...        16.7860        1.3547
+1      CatBoostRegressor        16.6879  ...        18.8615        1.3728
+2  DecisionTreeRegressor        17.7515  ...        19.3094        1.5124
+3                  Ridge        28.8777  ...        38.7434        4.1214
+4       LinearRegression        28.9854  ...        39.0110        5.1527
+5                  Lasso        45.3341  ...        39.9249        1.3058
+
+[6 rows x 11 columns]
+
+========================================================================
+Ячейка 9
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 4. Оценка моделей на validation
+
+Обучаем исходные модели на всём train. Сохраняем прогнозы по SKU и используем их повторно в диагностике. Оба Dummy взяты из отчёта baseline и оценены на тех же карточках validation.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 10
+Тип: code
+Номер выполнения: 6
+--- Полное содержимое ячейки ---
+reports = root / "reports"
+figures = reports / "figures" / "regression"
+figures.mkdir(parents=True, exist_ok=True)
+validation_models, validation_predictions, validation_rows = {}, {}, []
+for name, estimator in models.items():
+    fitted = fit_model(estimator, X_train, y_train_log, f"{name}, validation")
+    prediction = predict_price(fitted, X_val)
+    validation_models[name] = fitted
+    validation_predictions[name] = prediction
+    validation_rows.append({"model": name, **measure(y_val, prediction)})
+
+baseline = pd.read_csv(reports / "baseline_regression.csv")
+baseline["model"] = "DummyRegressor (" + baseline["strategy"] + ")"
+for row in baseline.itertuples(index=False):
+    validation_predictions[row.model] = np.full(len(y_val), row.prediction_rub)
+
+validation_metrics = (
+    pd.concat([pd.DataFrame(validation_rows), baseline[["model", *metric_columns]]], ignore_index=True)
+    .sort_values("mape_pct", ignore_index=True)
+)
+display(validation_metrics.round(4))
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>model</th>
+      <th>mape_pct</th>
+      <th>mae_rub</th>
+      <th>rmse_rub</th>
+      <th>r2</th>
+      <th>wape_pct</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>RandomForestRegressor</td>
+      <td>13.0776</td>
+      <td>285.7253</td>
+      <td>550.7930</td>
+      <td>0.7339</td>
+      <td>14.6377</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>DecisionTreeRegressor</td>
+      <td>15.0853</td>
+      <td>327.6443</td>
+      <td>646.3494</td>
+      <td>0.6335</td>
+      <td>16.7852</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>CatBoostRegressor</td>
+      <td>15.2090</td>
+      <td>311.9869</td>
+      <td>571.6987</td>
+      <td>0.7133</td>
+      <td>15.9831</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>Ridge</td>
+      <td>27.3664</td>
+      <td>545.0840</td>
+      <td>2464.2681</td>
+      <td>-4.3267</td>
+      <td>27.9246</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>LinearRegression</td>
+      <td>27.4850</td>
+      <td>549.1328</td>
+      <td>2524.7421</td>
+      <td>-4.5914</td>
+      <td>28.1320</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>DummyRegressor (median)</td>
+      <td>44.0225</td>
+      <td>704.9789</td>
+      <td>1090.7554</td>
+      <td>-0.0436</td>
+      <td>36.1160</td>
+    </tr>
+    <tr>
+      <th>6</th>
+      <td>Lasso</td>
+      <td>44.2874</td>
+      <td>705.0676</td>
+      <td>1088.7154</td>
+      <td>-0.0397</td>
+      <td>36.1206</td>
+    </tr>
+    <tr>
+      <th>7</th>
+      <td>DummyRegressor (mean)</td>
+      <td>55.7885</td>
+      <td>766.1743</td>
+      <td>1072.9851</td>
+      <td>-0.0099</td>
+      <td>39.2511</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+                     model  mape_pct   mae_rub   rmse_rub      r2  wape_pct
+0    RandomForestRegressor   13.0776  285.7253   550.7930  0.7339   14.6377
+1    DecisionTreeRegressor   15.0853  327.6443   646.3494  0.6335   16.7852
+2        CatBoostRegressor   15.2090  311.9869   571.6987  0.7133   15.9831
+3                    Ridge   27.3664  545.0840  2464.2681 -4.3267   27.9246
+4         LinearRegression   27.4850  549.1328  2524.7421 -4.5914   28.1320
+5  DummyRegressor (median)   44.0225  704.9789  1090.7554 -0.0436   36.1160
+6                    Lasso   44.2874  705.0676  1088.7154 -0.0397   36.1206
+7    DummyRegressor (mean)   55.7885  766.1743  1072.9851 -0.0099   39.2511
+
+========================================================================
+Ячейка 11
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 5. Сравнение исходной и логарифмированной цены
+
+Сравниваем три модели на одинаковых карточках и при одинаковых заданных параметрах. У CatBoost сохраняем автоматический выбор learning_rate. Прогнозы log-моделей уже получены. Логарифм сжимает большие цены и меняет оптимизируемую ошибку. Меньшая ошибка в логарифмах сама по себе не гарантирует меньшую ошибку в рублях после обратного преобразования.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 12
+Тип: code
+Номер выполнения: 7
+--- Полное содержимое ячейки ---
+target_rows, prediction_blocks = [], []
+
+def prediction_table(name, scale, prediction):
+    return pd.DataFrame({
+        "sku": y_val.index, "model": name, "target_scale": scale,
+        "actual_price_rub": y_val.to_numpy(), "predicted_price_rub": prediction,
+    })
+
+for name, prediction in validation_predictions.items():
+    scale = "log1p(price)" if name in models else "price"
+    prediction_blocks.append(prediction_table(name, scale, prediction))
+
+for name in ("LinearRegression", "RandomForestRegressor", "CatBoostRegressor"):
+    fitted = fit_model(models[name], X_train, y_train, f"{name}, raw validation")
+    raw_prediction = predict_price(fitted, X_val, log_target=False)
+    for scale, prediction in [("price", raw_prediction), ("log1p(price)", validation_predictions[name])]:
+        target_rows.append({"model": name, "target_scale": scale, **measure(y_val, prediction)})
+    prediction_blocks.append(prediction_table(name, "price", raw_prediction))
+
+target_comparison = pd.DataFrame(target_rows).set_index(["model", "target_scale"])
+display(target_comparison.round(4))
+predictions = pd.concat(prediction_blocks, ignore_index=True)
+assert len(predictions) == 11 * len(validation)
+assert not predictions.duplicated(["sku", "model", "target_scale"]).any()
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th></th>
+      <th>mape_pct</th>
+      <th>mae_rub</th>
+      <th>rmse_rub</th>
+      <th>r2</th>
+      <th>wape_pct</th>
+    </tr>
+    <tr>
+      <th>model</th>
+      <th>target_scale</th>
+      <th></th>
+      <th></th>
+      <th></th>
+      <th></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th rowspan="2" valign="top">LinearRegression</th>
+      <th>price</th>
+      <td>24.6275</td>
+      <td>430.1194</td>
+      <td>764.0921</td>
+      <td>0.4879</td>
+      <td>22.0350</td>
+    </tr>
+    <tr>
+      <th>log1p(price)</th>
+      <td>27.4850</td>
+      <td>549.1328</td>
+      <td>2524.7421</td>
+      <td>-4.5914</td>
+      <td>28.1320</td>
+    </tr>
+    <tr>
+      <th rowspan="2" valign="top">RandomForestRegressor</th>
+      <th>price</th>
+      <td>13.2379</td>
+      <td>273.7606</td>
+      <td>504.0436</td>
+      <td>0.7771</td>
+      <td>14.0247</td>
+    </tr>
+    <tr>
+      <th>log1p(price)</th>
+      <td>13.0776</td>
+      <td>285.7253</td>
+      <td>550.7930</td>
+      <td>0.7339</td>
+      <td>14.6377</td>
+    </tr>
+    <tr>
+      <th rowspan="2" valign="top">CatBoostRegressor</th>
+      <th>price</th>
+      <td>18.6654</td>
+      <td>346.5799</td>
+      <td>583.1247</td>
+      <td>0.7017</td>
+      <td>17.7553</td>
+    </tr>
+    <tr>
+      <th>log1p(price)</th>
+      <td>15.2090</td>
+      <td>311.9869</td>
+      <td>571.6987</td>
+      <td>0.7133</td>
+      <td>15.9831</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+                                    mape_pct   mae_rub  ...      r2  wape_pct
+model                 target_scale                      ...
+LinearRegression      price          24.6275  430.1194  ...  0.4879   22.0350
+                      log1p(price)   27.4850  549.1328  ... -4.5914   28.1320
+RandomForestRegressor price          13.2379  273.7606  ...  0.7771   14.0247
+                      log1p(price)   13.0776  285.7253  ...  0.7339   14.6377
+CatBoostRegressor     price          18.6654  346.5799  ...  0.7017   17.7553
+                      log1p(price)   15.2090  311.9869  ...  0.7133   15.9831
+
+[6 rows x 5 columns]
+
+========================================================================
+Ячейка 13
+Тип: code
+Номер выполнения: 8
+--- Полное содержимое ячейки ---
+target_plot = target_comparison.rename(index={
+    "RandomForestRegressor": "Random Forest",
+    "CatBoostRegressor": "CatBoost",
+}, level="model")
+fig, axes = plt.subplots(2, 3, figsize=(13, 7), layout="constrained")
+for ax, column, label in zip(
+    axes.flat, ("mape_pct", "wape_pct", "mae_rub", "rmse_rub", "r2"),
+    ("MAPE, %", "WAPE, %", "MAE, ₽", "RMSE, ₽", "R²"),
+):
+    target_plot[column].unstack("target_scale")[["price", "log1p(price)"]].plot.bar(
+        ax=ax, rot=0, legend=False,
+    )
+    ax.set(title=label, xlabel="")
+    ax.axhline(0, color="0.5", linewidth=0.8)
+axes.flat[0].legend(title="Цель обучения")
+axes.flat[-1].set_visible(False)
+fig.savefig(figures / "validation_target_scale_metrics.png", dpi=200, bbox_inches="tight")
+plt.show()
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+[Графический вывод присутствует: image/png. Файл: regression_figures/04_validation_target_scale_metrics.png]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 14
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 6. Исследование L1- и L2-регуляризации
+
+Меняем alpha при прежних фолдах, линейной предобработке и цели log1p(price). Считаем MAPE на обучающей и отложенной частях каждого фолда. На всём train оцениваем коэффициенты без свободного члена. Коэффициент считаем ненулевым при $|w_j|>10^{-8}$.
+
+Если Lasso выдаёт предупреждение о сходимости, сохраняем его и отдельно повторяем соответствующее значение alpha с увеличенным лимитом итераций. Основная конфигурация сохраняется.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 15
+Тип: code
+Номер выполнения: 9
+--- Полное содержимое ячейки ---
+def fold_mape(estimator, label):
+    train_scores, cv_scores = [], []
+    for fold, (fit_idx, eval_idx) in enumerate(folds, start=1):
+        fit_x, fit_y = X_train.iloc[fit_idx], y_train.iloc[fit_idx]
+        fitted = fit_model(estimator, fit_x, y_train_log.iloc[fit_idx], f"{label}, фолд {fold}")
+        train_scores.append(100 * mean_absolute_percentage_error(fit_y, predict_price(fitted, fit_x)))
+        cv_scores.append(100 * mean_absolute_percentage_error(
+            y_train.iloc[eval_idx], predict_price(fitted, X_train.iloc[eval_idx])
+        ))
+    return {
+        "train_mape_pct_mean": np.mean(train_scores),
+        "cv_mape_pct_mean": np.mean(cv_scores),
+        "cv_mape_pct_std": np.std(cv_scores, ddof=0),
+    }
+
+def regularization_result(name, alpha, max_iter=None):
+    estimator = clone(models[name]).set_params(model__alpha=alpha)
+    if max_iter is not None:
+        estimator.set_params(model__max_iter=max_iter)
+    limit = estimator.get_params()["model__max_iter"]
+    label = f"{name}, alpha={alpha:g}, max_iter={limit}"
+    before = len(warning_rows)
+    scores = fold_mape(estimator, label)
+    if alpha == 1 and max_iter is None:
+        fitted = validation_models[name]
+        prediction = validation_predictions[name]
+    else:
+        fitted = fit_model(estimator, X_train, y_train_log, f"{label}, validation")
+        prediction = predict_price(fitted, X_val)
+    coefficients = fitted.named_steps["model"].coef_
+    return {
+        "model": name, "alpha": alpha, "max_iter": limit, **scores,
+        "validation_mape_pct": 100 * mean_absolute_percentage_error(y_val, prediction),
+        "l1_norm": np.linalg.norm(coefficients, ord=1),
+        "l2_norm": np.linalg.norm(coefficients, ord=2),
+        "nonzero": np.count_nonzero(np.abs(coefficients) > 1e-8),
+        "convergence_warnings": sum(row["Тип"] == "ConvergenceWarning" for row in warning_rows[before:]),
+    }
+
+alphas = [0.0001, 0.001, 0.01, 0.1, 1, 10, 100]
+regularization_rows, retry_rows = [], []
+for name in ("Ridge", "Lasso"):
+    for alpha in alphas:
+        row = regularization_result(name, alpha)
+        regularization_rows.append(row)
+        if name == "Lasso" and row["convergence_warnings"]:
+            retry_rows.append(regularization_result(name, alpha, max_iter=50000))
+
+regularization = pd.DataFrame(regularization_rows)
+display(regularization.round(4))
+if retry_rows:
+    display(pd.DataFrame(retry_rows).round(4))
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 4), layout="constrained")
+for ax, name in zip(axes, ("Ridge", "Lasso")):
+    rows = regularization.loc[regularization["model"].eq(name)]
+    ax.semilogx(rows["alpha"], rows["train_mape_pct_mean"], "o-", label="Train")
+    ax.semilogx(rows["alpha"], rows["cv_mape_pct_mean"], "o-", label="CV")
+    ax.set(title=name, xlabel="alpha", ylabel="MAPE, %")
+    ax.legend()
+fig.savefig(figures / "regularization_train_cv_mape.png", dpi=200, bbox_inches="tight")
+plt.show()
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>model</th>
+      <th>alpha</th>
+      <th>max_iter</th>
+      <th>train_mape_pct_mean</th>
+      <th>cv_mape_pct_mean</th>
+      <th>cv_mape_pct_std</th>
+      <th>validation_mape_pct</th>
+      <th>l1_norm</th>
+      <th>l2_norm</th>
+      <th>nonzero</th>
+      <th>convergence_warnings</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>Ridge</td>
+      <td>0.0001</td>
+      <td>NaN</td>
+      <td>23.3159</td>
+      <td>28.9829</td>
+      <td>0.7319</td>
+      <td>27.4853</td>
+      <td>130.5358</td>
+      <td>8.5191</td>
+      <td>476</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>Ridge</td>
+      <td>0.0010</td>
+      <td>NaN</td>
+      <td>23.3168</td>
+      <td>28.9796</td>
+      <td>0.7313</td>
+      <td>27.4849</td>
+      <td>130.4578</td>
+      <td>8.5134</td>
+      <td>476</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>Ridge</td>
+      <td>0.0100</td>
+      <td>NaN</td>
+      <td>23.3319</td>
+      <td>28.9643</td>
+      <td>0.7297</td>
+      <td>27.4746</td>
+      <td>129.6712</td>
+      <td>8.4569</td>
+      <td>476</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>Ridge</td>
+      <td>0.1000</td>
+      <td>NaN</td>
+      <td>23.4969</td>
+      <td>28.8452</td>
+      <td>0.7030</td>
+      <td>27.3964</td>
+      <td>122.9727</td>
+      <td>7.9615</td>
+      <td>476</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>Ridge</td>
+      <td>1.0000</td>
+      <td>NaN</td>
+      <td>24.7844</td>
+      <td>28.8777</td>
+      <td>0.5659</td>
+      <td>27.3664</td>
+      <td>88.4108</td>
+      <td>5.6135</td>
+      <td>476</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>Ridge</td>
+      <td>10.0000</td>
+      <td>NaN</td>
+      <td>28.8261</td>
+      <td>30.9288</td>
+      <td>0.8702</td>
+      <td>29.0376</td>
+      <td>35.1816</td>
+      <td>2.4142</td>
+      <td>476</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>6</th>
+      <td>Ridge</td>
+      <td>100.0000</td>
+      <td>NaN</td>
+      <td>32.9478</td>
+      <td>33.7757</td>
+      <td>1.2195</td>
+      <td>32.3954</td>
+      <td>8.1306</td>
+      <td>0.6845</td>
+      <td>476</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>7</th>
+      <td>Lasso</td>
+      <td>0.0001</td>
+      <td>1000.0</td>
+      <td>24.7931</td>
+      <td>28.9163</td>
+      <td>0.6553</td>
+      <td>27.4188</td>
+      <td>73.8299</td>
+      <td>6.3123</td>
+      <td>320</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>8</th>
+      <td>Lasso</td>
+      <td>0.0010</td>
+      <td>1000.0</td>
+      <td>30.7748</td>
+      <td>32.1309</td>
+      <td>0.8055</td>
+      <td>30.0405</td>
+      <td>11.5291</td>
+      <td>1.8747</td>
+      <td>79</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>9</th>
+      <td>Lasso</td>
+      <td>0.0100</td>
+      <td>1000.0</td>
+      <td>34.8145</td>
+      <td>35.0872</td>
+      <td>1.2118</td>
+      <td>33.6220</td>
+      <td>0.6096</td>
+      <td>0.3403</td>
+      <td>7</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>10</th>
+      <td>Lasso</td>
+      <td>0.1000</td>
+      <td>1000.0</td>
+      <td>37.2099</td>
+      <td>37.2528</td>
+      <td>0.6454</td>
+      <td>36.4711</td>
+      <td>0.2193</td>
+      <td>0.2193</td>
+      <td>1</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>11</th>
+      <td>Lasso</td>
+      <td>1.0000</td>
+      <td>1000.0</td>
+      <td>45.3173</td>
+      <td>45.3341</td>
+      <td>0.7580</td>
+      <td>44.2874</td>
+      <td>0.0000</td>
+      <td>0.0000</td>
+      <td>0</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>12</th>
+      <td>Lasso</td>
+      <td>10.0000</td>
+      <td>1000.0</td>
+      <td>45.3173</td>
+      <td>45.3341</td>
+      <td>0.7580</td>
+      <td>44.2874</td>
+      <td>0.0000</td>
+      <td>0.0000</td>
+      <td>0</td>
+      <td>0</td>
+    </tr>
+    <tr>
+      <th>13</th>
+      <td>Lasso</td>
+      <td>100.0000</td>
+      <td>1000.0</td>
+      <td>45.3173</td>
+      <td>45.3341</td>
+      <td>0.7580</td>
+      <td>44.2874</td>
+      <td>0.0000</td>
+      <td>0.0000</td>
+      <td>0</td>
+      <td>0</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+    model     alpha  max_iter  ...  l2_norm  nonzero  convergence_warnings
+0   Ridge    0.0001       NaN  ...   8.5191      476                     0
+1   Ridge    0.0010       NaN  ...   8.5134      476                     0
+2   Ridge    0.0100       NaN  ...   8.4569      476                     0
+3   Ridge    0.1000       NaN  ...   7.9615      476                     0
+4   Ridge    1.0000       NaN  ...   5.6135      476                     0
+5   Ridge   10.0000       NaN  ...   2.4142      476                     0
+6   Ridge  100.0000       NaN  ...   0.6845      476                     0
+7   Lasso    0.0001    1000.0  ...   6.3123      320                     0
+8   Lasso    0.0010    1000.0  ...   1.8747       79                     0
+9   Lasso    0.0100    1000.0  ...   0.3403        7                     0
+10  Lasso    0.1000    1000.0  ...   0.2193        1                     0
+11  Lasso    1.0000    1000.0  ...   0.0000        0                     0
+12  Lasso   10.0000    1000.0  ...   0.0000        0                     0
+13  Lasso  100.0000    1000.0  ...   0.0000        0                     0
+
+[14 rows x 11 columns]
+
+[Вывод 2: display_data]
+[Графический вывод присутствует: image/png. Файл: regression_figures/01_regularization_train_cv_mape.png]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 16
+Тип: code
+Номер выполнения: 10
+--- Полное содержимое ячейки ---
+fig, axes = plt.subplots(1, 3, figsize=(12, 3.7), layout="constrained")
+for ax, name, column, label in [
+    (axes[0], "Ridge", "l2_norm", "L2-норма"),
+    (axes[1], "Lasso", "l1_norm", "L1-норма"),
+    (axes[2], "Lasso", "nonzero", "Ненулевых коэффициентов"),
+]:
+    rows = regularization.loc[regularization["model"].eq(name)]
+    ax.semilogx(rows["alpha"], rows[column], "o-")
+    ax.set(title=name, xlabel="alpha", ylabel=label)
+fig.savefig(figures / "regularization_coefficient_norms.png", dpi=200, bbox_inches="tight")
+plt.show()
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+[Графический вывод присутствует: image/png. Файл: regression_figures/05_regularization_coefficient_norms.png]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 17
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 7. Исследование глубины решающего дерева
+
+Меняем max_depth одного дерева с критерием squared_error. Сравнение train и CV показывает, как увеличение глубины влияет на обучение и обобщение.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 18
+Тип: code
+Номер выполнения: 11
+--- Полное содержимое ячейки ---
+depth_rows = []
+for depth in (2, 4, 6, 8, 10, 15, 20, None):
+    estimator = clone(models["DecisionTreeRegressor"]).set_params(model__max_depth=depth)
+    scores = fold_mape(estimator, f"Дерево, max_depth={depth}")
+    if depth is None:
+        prediction = validation_predictions["DecisionTreeRegressor"]
+    else:
+        fitted = fit_model(estimator, X_train, y_train_log, f"Дерево, max_depth={depth}, validation")
+        prediction = predict_price(fitted, X_val)
+    depth_rows.append({
+        "max_depth": str(depth), **scores,
+        "validation_mape_pct": 100 * mean_absolute_percentage_error(y_val, prediction),
+    })
+
+depth_results = pd.DataFrame(depth_rows)
+display(depth_results.round(4))
+ax = depth_results.set_index("max_depth")[["train_mape_pct_mean", "cv_mape_pct_mean"]].rename(
+    columns={"train_mape_pct_mean": "Train", "cv_mape_pct_mean": "CV"}
+).plot(marker="o", figsize=(7, 4))
+ax.set(xlabel="max_depth", ylabel="MAPE, %", title="Глубина отдельного дерева")
+ax.figure.savefig(figures / "tree_depth_train_cv_mape.png", dpi=200, bbox_inches="tight")
+plt.show()
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>max_depth</th>
+      <th>train_mape_pct_mean</th>
+      <th>cv_mape_pct_mean</th>
+      <th>cv_mape_pct_std</th>
+      <th>validation_mape_pct</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>2</td>
+      <td>29.4799</td>
+      <td>29.8465</td>
+      <td>0.8387</td>
+      <td>29.8383</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>4</td>
+      <td>24.4495</td>
+      <td>25.5628</td>
+      <td>0.3675</td>
+      <td>25.2497</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>6</td>
+      <td>21.2214</td>
+      <td>23.1715</td>
+      <td>0.8259</td>
+      <td>21.6606</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>8</td>
+      <td>18.6553</td>
+      <td>21.5154</td>
+      <td>0.6559</td>
+      <td>20.4342</td>
+    </tr>
+    <tr>
+      <th>4</th>
+      <td>10</td>
+      <td>16.4280</td>
+      <td>20.5330</td>
+      <td>0.5134</td>
+      <td>19.0958</td>
+    </tr>
+    <tr>
+      <th>5</th>
+      <td>15</td>
+      <td>11.8803</td>
+      <td>19.0882</td>
+      <td>0.4619</td>
+      <td>16.1849</td>
+    </tr>
+    <tr>
+      <th>6</th>
+      <td>20</td>
+      <td>8.5370</td>
+      <td>18.5239</td>
+      <td>0.4912</td>
+      <td>15.8079</td>
+    </tr>
+    <tr>
+      <th>7</th>
+      <td>None</td>
+      <td>2.7399</td>
+      <td>17.7515</td>
+      <td>0.6565</td>
+      <td>15.0853</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+  max_depth  train_mape_pct_mean  ...  cv_mape_pct_std  validation_mape_pct
+0         2              29.4799  ...           0.8387              29.8383
+1         4              24.4495  ...           0.3675              25.2497
+2         6              21.2214  ...           0.8259              21.6606
+3         8              18.6553  ...           0.6559              20.4342
+4        10              16.4280  ...           0.5134              19.0958
+5        15              11.8803  ...           0.4619              16.1849
+6        20               8.5370  ...           0.4912              15.8079
+7      None               2.7399  ...           0.6565              15.0853
+
+[8 rows x 5 columns]
+
+[Вывод 2: display_data]
+[Графический вывод присутствует: image/png. Файл: regression_figures/02_tree_depth_train_cv_mape.png]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 19
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+Покажем корень и следующие два уровня дерева, уже обученного на полном train. Подписи ветвлений используют имена после предобработки. Поля **value** и **squared_error** относятся к цели log1p(price): первое показывает среднее значение логарифмированной цели в узле, второе — средний квадрат отклонений от этого среднего.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 20
+Тип: code
+Номер выполнения: 12
+--- Полное содержимое ячейки ---
+tree_pipeline = validation_models["DecisionTreeRegressor"]
+tree = tree_pipeline.named_steps["model"]
+feature_names = tree_pipeline.named_steps["preprocessing"].get_feature_names_out()
+fig, ax = plt.subplots(figsize=(15, 5), layout="constrained")
+plot_tree(tree, max_depth=2, feature_names=feature_names, filled=True,
+          rounded=True, precision=2, fontsize=8, ax=ax)
+fig.savefig(figures / "decision_tree_first_levels.png", dpi=200, bbox_inches="tight")
+plt.show()
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+[Графический вывод присутствует: image/png. Файл: regression_figures/06_decision_tree_first_levels.png]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 21
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 8. Анализ ошибок
+
+Сравним факт и прогноз на validation и посмотрим, какую долю суммы квадратов ошибок дают десять крупнейших промахов. Для примеров берём линейную регрессию и случайный лес. Все карточки остаются в расчётах.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 22
+Тип: code
+Номер выполнения: 13
+--- Полное содержимое ячейки ---
+error_rows = []
+fig, axes = plt.subplots(1, 2, figsize=(10, 4), layout="constrained")
+for ax, name in zip(axes, ("LinearRegression", "RandomForestRegressor")):
+    prediction = validation_predictions[name]
+    absolute_error = (y_val - prediction).abs()
+    top = absolute_error.nlargest(10)
+    error_rows.append({
+        "model": name, "max_absolute_error_rub": top.iloc[0],
+        "top10_squared_error_share_pct": 100 * top.pow(2).sum() / absolute_error.pow(2).sum(),
+    })
+    limit = max(y_val.max(), prediction.max())
+    ax.scatter(y_val, prediction, s=12, alpha=0.45)
+    ax.plot([0, limit], [0, limit], "--", color="tab:orange")
+    ax.set(title=name, xlabel="Факт, ₽", ylabel="Прогноз, ₽", xlim=(0, limit), ylim=(0, limit))
+fig.savefig(figures / "validation_actual_vs_predicted_full.png", dpi=200, bbox_inches="tight")
+plt.show()
+
+ridge_error = (y_val - validation_predictions["Ridge"]).abs()
+ridge_top = ridge_error.nlargest(10)
+error_rows.append({
+    "model": "Ridge", "max_absolute_error_rub": ridge_top.iloc[0],
+    "top10_squared_error_share_pct": 100 * ridge_top.pow(2).sum() / ridge_error.pow(2).sum(),
+})
+error_summary = pd.DataFrame(error_rows)
+display(error_summary.round(2))
+linear_errors = (y_val - validation_predictions["LinearRegression"]).abs()
+top_sku = linear_errors.nlargest(10).index
+display(validation[["name", "brand", "weight_g_actual", "price"]].assign(
+    prediction_rub=validation_predictions["LinearRegression"], absolute_error_rub=linear_errors
+).loc[top_sku].round(2))
+
+if warning_rows:
+    with pd.option_context("display.max_colwidth", None, "display.max_rows", None):
+        display(pd.DataFrame(warning_rows))
+else:
+    print("Предупреждений при обучении не получено.")
+--- Сохранённые выводы ---
+
+[Вывод 1: stream]
+Поток: stdout
+Предупреждений при обучении не получено.
+
+
+[Вывод 2: display_data]
+[Графический вывод присутствует: image/png. Файл: regression_figures/03_actual_vs_predicted_lr_rf.png]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+[Вывод 3: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>model</th>
+      <th>max_absolute_error_rub</th>
+      <th>top10_squared_error_share_pct</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>LinearRegression</td>
+      <td>66864.59</td>
+      <td>94.63</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>RandomForestRegressor</td>
+      <td>5248.37</td>
+      <td>48.18</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>Ridge</td>
+      <td>65180.60</td>
+      <td>94.55</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+                   model  max_absolute_error_rub  top10_squared_error_share_pct
+0       LinearRegression                66864.59                          94.63
+1  RandomForestRegressor                 5248.37                          48.18
+2                  Ridge                65180.60                          94.55
+
+[Вывод 4: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>name</th>
+      <th>brand</th>
+      <th>weight_g_actual</th>
+      <th>price</th>
+      <th>prediction_rub</th>
+      <th>absolute_error_rub</th>
+    </tr>
+    <tr>
+      <th>sku</th>
+      <th></th>
+      <th></th>
+      <th></th>
+      <th></th>
+      <th></th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>3545678843</th>
+      <td>Кофе в зернах Fine Cup Nero Espresso 10 кг, 10...</td>
+      <td>Fine Cup</td>
+      <td>10000</td>
+      <td>12390</td>
+      <td>79254.59</td>
+      <td>66864.59</td>
+    </tr>
+    <tr>
+      <th>429686203</th>
+      <td>Lavazza Кофе Qualita Oro натуральный жареный в...</td>
+      <td>Lavazza</td>
+      <td>1000</td>
+      <td>7797</td>
+      <td>1946.91</td>
+      <td>5850.09</td>
+    </tr>
+    <tr>
+      <th>2015030688</th>
+      <td>Кофе в зернах DeLonghi Signature coffee Mild B...</td>
+      <td>DeLonghi</td>
+      <td>1000</td>
+      <td>5252</td>
+      <td>1935.38</td>
+      <td>3316.62</td>
+    </tr>
+    <tr>
+      <th>163611995</th>
+      <td>Кофе в зернах "Рокка" 100% "Ямайка Блю Маунтин...</td>
+      <td>ROKKA</td>
+      <td>200</td>
+      <td>6103</td>
+      <td>2843.69</td>
+      <td>3259.31</td>
+    </tr>
+    <tr>
+      <th>278969132</th>
+      <td>Зерновой Кофе "Доминикана", 500 г</td>
+      <td>Подари чай</td>
+      <td>500</td>
+      <td>6095</td>
+      <td>2977.75</td>
+      <td>3117.25</td>
+    </tr>
+    <tr>
+      <th>2072047740</th>
+      <td>Кофе в зернах DeMarco Fresh Roast Rich, 3 кг (...</td>
+      <td>DeMarco</td>
+      <td>3000</td>
+      <td>6415</td>
+      <td>3377.70</td>
+      <td>3037.30</td>
+    </tr>
+    <tr>
+      <th>4919473750</th>
+      <td>Кофе в зернах Bushido (Бушидо) Red Katana 1 кг</td>
+      <td>Bushido</td>
+      <td>1000</td>
+      <td>4612</td>
+      <td>1598.39</td>
+      <td>3013.61</td>
+    </tr>
+    <tr>
+      <th>1538869768</th>
+      <td>Кофе в зернах Lavazza Top Class Gran Gusto, 1 кг</td>
+      <td>Lavazza</td>
+      <td>1000</td>
+      <td>4535</td>
+      <td>1640.87</td>
+      <td>2894.13</td>
+    </tr>
+    <tr>
+      <th>879885246</th>
+      <td>Кофе в зернах Gracias Cafe bombon набор из 5 п...</td>
+      <td>GRACIAS</td>
+      <td>5000</td>
+      <td>7454</td>
+      <td>5319.16</td>
+      <td>2134.84</td>
+    </tr>
+    <tr>
+      <th>4775469386</th>
+      <td>Кофе в зернах 1 кг Вьетнам 100% робуста</td>
+      <td>NaN</td>
+      <td>1000</td>
+      <td>3244</td>
+      <td>1121.02</td>
+      <td>2122.98</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+                                                         name  ...  absolute_error_rub
+sku                                                            ...
+3545678843  Кофе в зернах Fine Cup Nero Espresso 10 кг, 10...  ...            66864.59
+429686203   Lavazza Кофе Qualita Oro натуральный жареный в...  ...             5850.09
+2015030688  Кофе в зернах DeLonghi Signature coffee Mild B...  ...             3316.62
+163611995   Кофе в зернах "Рокка" 100% "Ямайка Блю Маунтин...  ...             3259.31
+278969132                   Зерновой Кофе "Доминикана", 500 г  ...             3117.25
+2072047740  Кофе в зернах DeMarco Fresh Roast Rich, 3 кг (...  ...             3037.30
+4919473750     Кофе в зернах Bushido (Бушидо) Red Katana 1 кг  ...             3013.61
+1538869768   Кофе в зернах Lavazza Top Class Gran Gusto, 1 кг  ...             2894.13
+879885246   Кофе в зернах Gracias Cafe bombon набор из 5 п...  ...             2134.84
+4775469386            Кофе в зернах 1 кг Вьетнам 100% робуста  ...             2122.98
+
+[10 rows x 6 columns]
+
+========================================================================
+Ячейка 23
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+Ниже обе модели показаны в одинаковых пределах. На первом рисунке диагональ обозначает идеальный прогноз. На втором остаток равен фактической цене минус прогноз, поэтому положительный остаток означает занижение цены. Ограничения осей действуют только на рисунки. Подписи считают карточки за пределами панелей, а метрики используют все 758 карточек validation.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 24
+Тип: code
+Номер выполнения: 14
+--- Полное содержимое ячейки ---
+comparison_models = ("LinearRegression", "RandomForestRegressor")
+fig, axes = plt.subplots(1, 2, figsize=(10, 4.5), sharex=True, sharey=True, layout="constrained")
+for ax, name in zip(axes, comparison_models):
+    predicted = validation_predictions[name]
+    inside = y_val.between(0, 6000) & (predicted >= 0) & (predicted <= 6000)
+    ax.scatter(y_val[inside], predicted[inside], s=12, alpha=0.45)
+    ax.plot([0, 6000], [0, 6000], "--", color="tab:orange")
+    ax.set(title=f"{name}\nВне области: {(~inside).sum()}", xlabel="Факт, ₽",
+           ylabel="Прогноз, ₽", xlim=(0, 6000), ylim=(0, 6000), aspect="equal")
+fig.savefig(figures / "validation_actual_vs_predicted_zoom.png", dpi=200, bbox_inches="tight")
+plt.show()
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 4), sharex=True, sharey=True, layout="constrained")
+for ax, name in zip(axes, comparison_models):
+    predicted = validation_predictions[name]
+    residual = y_val - predicted
+    inside = (predicted >= 0) & (predicted <= 6000) & residual.between(-2000, 2000)
+    ax.scatter(predicted[inside], residual[inside], s=12, alpha=0.45)
+    ax.axhline(0, linestyle="--", color="tab:orange")
+    ax.set(title=f"{name}\nВне области: {(~inside).sum()}", xlabel="Прогноз, ₽",
+           ylabel="Остаток, ₽", xlim=(0, 6000), ylim=(-2000, 2000))
+fig.savefig(figures / "validation_residuals_zoom.png", dpi=200, bbox_inches="tight")
+plt.show()
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+[Графический вывод присутствует: image/png. Файл: regression_figures/07_validation_actual_vs_predicted_zoom.png]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+[Вывод 2: display_data]
+[Графический вывод присутствует: image/png. Файл: regression_figures/08_validation_residuals_zoom.png]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 25
+Тип: code
+Номер выполнения: 15
+--- Полное содержимое ячейки ---
+predictions.to_csv(reports / "price_regression_predictions.csv", index=False)
+cv_metrics.to_csv(reports / "price_regression_cv.csv", index=False)
+validation_metrics.to_csv(reports / "price_regression_validation.csv", index=False)
+regularization.to_csv(reports / "price_regression_regularization.csv", index=False)
+depth_results.to_csv(reports / "price_regression_tree_depth.csv", index=False)
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 26
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 9. Выводы
+
+- **Исходные модели.** Random Forest с логарифмической целью показал наименьшую MAPE в основном сравнении: 14,58% в CV и 13,08% на validation. Медианный Dummy дал 44,02% на validation. WAPE составила 14,64% у леса и 36,12% у медианного Dummy.
+- **Шкала цели.** На validation логарифмирование уменьшило MAPE у леса с 13,24% до 13,08%. При этом WAPE выросла с 14,02% до 14,64%, а RMSE — с 504 до 551 ₽. При оценке средней процентной ошибки и общей ошибки в рублях разные шкалы обучения могут давать разные преимущества. У CatBoost log улучшил все пять метрик. У LinearRegression по всем пяти метрикам лучше оказалась исходная цена.
+- **Регуляризация.** Лучшая CV MAPE Ridge в проверенной сетке — **28,8452% при alpha=0,1**, Lasso — **28,9163% при alpha=0,0001**. Уменьшение alpha заметно улучшило Lasso относительно **45,3341% при alpha=1**. При alpha=1 все коэффициенты Lasso равны нулю, остаётся свободный член и прогноз становится константой. Оба улучшенных линейных варианта уступили Random Forest по MAPE.
+- **Глубина дерева.** В исследованном диапазоне с ростом глубины разрыв между train и CV увеличился с 0,37 до 15,01 п.п. При этом CV MAPE снизилась с 29,85% до 17,75%. У дерева без ограничения глубины наименьшая CV MAPE среди проверенных вариантов.
+- **Крупные ошибки.** Десять крупнейших промахов дали 94,63% суммы квадратов ошибок LinearRegression и 94,55% у Ridge на validation. Из-за квадрата ошибки отдельные крупные расхождения в рублях сильно влияют на RMSE.
+
+Эти выводы относятся к train и validation эксперимента A. Выбранная ранее итоговая модель сохраняется.
+--- Сохранённые выводы ---
+(нет)

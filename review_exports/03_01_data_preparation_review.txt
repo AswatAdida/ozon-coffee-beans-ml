@@ -1,0 +1,353 @@
+Источник: notebooks/03_01_data_preparation.ipynb
+
+
+========================================================================
+Ячейка 1
+Тип: markdown
+Номер выполнения: —
+# 3.2. Разделение выборки для моделирования
+
+## 1. Постановка задач
+
+- **Регрессия** — прогноз цены упаковки кофе в рублях (`price`).
+- **Классификация** — прогноз класса текущей популярности (`popularity_class`). Классы определены по числу отзывов. Это приближённый показатель накопленной популярности на момент сбора данных. Будущие продажи в данных не наблюдаются.
+
+На **train** обучаем модели и подбираем гиперпараметры с помощью пятифолдовой кросс-валидации внутри train. **Validation** используем для дополнительной оценки моделей, **test** — для итоговой оценки выбранной модели. Validation и test образуют отложенную часть выборки (hold-out). Качество на train может быть завышено из-за переобучения. Подбор по test также сделал бы итоговую оценку оптимистичной.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 2
+Тип: markdown
+Номер выполнения: —
+## 2. Загрузка подготовленного датасета
+
+Используем итоговую таблицу EDA. Для обеих задач берём одинаковые назначения SKU. Сохраняем 50 карточек, для которых в EDA при отсутствии числа отзывов использовали ноль.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 3
+Тип: code
+Номер выполнения: 1
+from itertools import combinations
+from pathlib import Path
+import sys
+
+from IPython.display import display
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from sklearn.model_selection import StratifiedGroupKFold, train_test_split
+
+root = Path.cwd()
+if root.name == "notebooks":
+    root = root.parent
+assert Path(sys.prefix).resolve() == (root / ".venv").resolve(), "Требуется проектное .venv"
+
+data = pd.read_csv(root / "data/processed/coffee_beans_eda.csv")
+labels = data["popularity_class"]
+assert len(data) == 5053
+assert data["sku"].notna().all() and data["sku"].is_unique
+assert np.isfinite(data["price"]).all() and data["price"].gt(0).all()
+assert labels.notna().all() and set(labels) == {0, 1, 2, 3}
+assert pd.api.types.is_bool_dtype(data["reviews_was_missing"])
+assert data["reviews_was_missing"].sum() == 50
+
+parts = ["train", "validation", "test"]
+seed = 42
+print(f"Python {sys.version.split()[0]}. Карточек: {len(data)}, столбцов: {data.shape[1]}.")
+--- Сохранённые выводы ---
+[Вывод 1: stream]
+Python 3.14.4. Карточек: 5053, столбцов: 59.
+
+
+========================================================================
+Ячейка 4
+Тип: markdown
+Номер выполнения: —
+## 3. Основное случайное разбиение A
+
+Сначала откладываем 30% карточек, затем делим отложенную часть пополам на validation и test. Целевые доли — 70%, 15% и 15%. Стратификация по `popularity_class` сохраняет примерно одинаковые доли классов во всех трёх выборках. Фиксируем `random_state=42` в обоих вызовах.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 5
+Тип: code
+Номер выполнения: 2
+train, holdout = train_test_split(
+    data.index, test_size=0.30, stratify=labels, random_state=seed
+)
+validation, test = train_test_split(
+    holdout, test_size=0.50, stratify=labels.loc[holdout], random_state=seed
+)
+random_parts = dict(zip(parts, [train, validation, test]))
+assert [len(random_parts[part]) for part in parts] == [3537, 758, 758]
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 6
+Тип: markdown
+Номер выполнения: —
+## 4. Проверка распределений целевых переменных
+
+Сравним размеры частей и распределение классов. Для цены посмотрим пять описательных статистик в рублях. Проверим, что каждый SKU встречается ровно в одной части.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 7
+Тип: code
+Номер выполнения: 3
+random_rows = pd.concat([
+    data.loc[indices].assign(split=part) for part, indices in random_parts.items()
+])
+assert len(random_rows) == len(data) and random_rows["sku"].is_unique
+assert set(random_rows["sku"]) == set(data["sku"])
+
+sizes = random_rows.groupby("split").size().reindex(parts)
+display(pd.DataFrame({"Карточек": sizes, "Доля, %": 100 * sizes / len(data)}).round(2))
+
+class_counts = pd.crosstab(random_rows["split"], random_rows["popularity_class"]).reindex(parts)
+assert class_counts.gt(0).all().all()
+class_counts.columns = ["0–99", "100–999", "1000–9999", "10000+"]
+class_shares = class_counts.div(sizes, axis=0).mul(100)
+display(pd.concat({"Карточек": class_counts, "Доля, %": class_shares.round(2)}, axis=1))
+
+price_stats = random_rows.groupby("split")["price"].agg(["mean", "median", "std", "min", "max"])
+price_stats.columns = ["Среднее", "Медиана", "Ст. отклонение", "Минимум", "Максимум"]
+display(price_stats.reindex(parts).round(2))
+
+ax = class_shares.plot.bar(figsize=(8, 3.5), rot=0)
+ax.set(xlabel="Выборка", ylabel="Доля карточек, %")
+ax.legend(title="Число отзывов", ncols=4)
+plt.tight_layout()
+plt.show()
+--- Сохранённые выводы ---
+[Вывод 1: display_data]
+--- text/plain ---
+            Карточек  Доля, %
+split
+train           3537     70.0
+validation       758     15.0
+test             758     15.0
+[Вывод 2: display_data]
+--- text/plain ---
+           Карточек                          Доля, %
+               0–99 100–999 1000–9999 10000+    0–99 100–999 1000–9999 10000+
+split
+train           820     963      1179    575   23.18   27.23     33.33  16.26
+validation      175     206       253    124   23.09   27.18     33.38  16.36
+test            176     206       253    123   23.22   27.18     33.38  16.23
+[Вывод 3: display_data]
+--- text/plain ---
+            Среднее  Медиана  Ст. отклонение  Минимум  Максимум
+split
+train       2058.15   1729.0         1839.08      285     64552
+validation  1951.98   1730.5         1068.42      296     12390
+test        2029.28   1727.5         1547.09      262     23745
+[Вывод 4: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 8
+Тип: markdown
+Номер выполнения: —
+## 5. Дополнительное групповое разбиение B
+
+В эксперименте A оцениваем прогноз для новых карточек при случайном разбиении каталога. Эксперимент B проверяет устойчивость модели на карточках с другими нормализованными названиями. Карточки с одинаковым названием могут относиться к разным физическим товарам или продавцам.
+
+Для B загружаем зафиксированные назначения SKU из `grouped_split.csv`. Для анализа названий убираем краевые пробелы, приводим регистр через `casefold()` и заменяем последовательности пробельных символов одним пробелом.
+
+При исправлении опечатки в регулярном выражении изменились нормализованные строки 2062 карточек. Состав всех 4087 групп по SKU сохранился. При правильной нормализации пересечений названий между частями B нет. Повторное построение B изменило бы назначения из-за изменения порядка ключей групп при формировании фолдов. Поэтому сохраняем исходные назначения SKU для воспроизводимости исследования.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 9
+Тип: code
+Номер выполнения: 4
+grouped_split = pd.read_csv(root / "data/splits/grouped_split.csv")
+assert grouped_split["sku"].is_unique and set(grouped_split["sku"]) == set(data["sku"])
+assert grouped_split["split"].value_counts().to_dict() == {
+    "train": 3537, "validation": 758, "test": 758,
+}
+grouped_rows = data.merge(grouped_split, on="sku", validate="one_to_one")
+assert pd.crosstab(grouped_rows["split"], grouped_rows["popularity_class"]).gt(0).all().all()
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 10
+Тип: markdown
+Номер выполнения: —
+В таблице ниже считаем уникальные нормализованные названия, общие для каждой пары частей. Далее показываем исходные пропуски числа отзывов и карточки с брендом, которого нет в train. Доля таких карточек рассчитана среди карточек с указанным брендом.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 11
+Тип: code
+Номер выполнения: 5
+name_overlaps = {}
+review_counts = {}
+brand_rows = []
+for experiment, rows in {"A": random_rows, "B": grouped_rows}.items():
+    normalized_names = rows["name"].str.strip().str.casefold().str.replace(r"\s+", " ", regex=True)
+    assert normalized_names.notna().all() and normalized_names.ne("").all()
+    names = normalized_names.groupby(rows["split"]).agg(set)
+    name_overlaps[experiment] = {
+        f"{left} / {right}": len(names[left] & names[right])
+        for left, right in combinations(parts, 2)
+    }
+
+    missing_reviews = rows.groupby("split")["reviews_was_missing"].sum()
+    assert missing_reviews.sum() == 50
+    review_counts[experiment] = missing_reviews.reindex(parts)
+
+    train_brands = rows.loc[rows["split"].eq("train"), "brand"].dropna()
+    for part in parts:
+        brands = rows.loc[rows["split"].eq(part), "brand"]
+        known = brands.dropna()
+        unseen = known[~known.isin(train_brands)]
+        brand_rows.append({
+            "Эксперимент": experiment,
+            "Выборка": part,
+            "Карточек без бренда": brands.isna().sum(),
+            "Брендов вне train": unseen.nunique(),
+            "Карточек с брендом вне train": len(unseen),
+            "Доля среди карточек с брендом, %": 100 * len(unseen) / len(known),
+        })
+
+overlaps = pd.DataFrame(name_overlaps)
+assert overlaps["B"].eq(0).all()
+display(overlaps.rename_axis("Общих названий"))
+display(pd.DataFrame(review_counts).rename_axis("Пропуски отзывов"))
+display(pd.DataFrame(brand_rows).set_index(["Эксперимент", "Выборка"]).round(2))
+--- Сохранённые выводы ---
+[Вывод 1: display_data]
+--- text/plain ---
+                      A  B
+Общих названий
+train / validation  102  0
+train / test        105  0
+validation / test    55  0
+[Вывод 2: display_data]
+--- text/plain ---
+                   A   B
+Пропуски отзывов
+train             30  34
+validation         8   7
+test              12   9
+[Вывод 3: display_data]
+--- text/plain ---
+                        Карточек без бренда  ...  Доля среди карточек с брендом, %
+Эксперимент Выборка                          ...
+A           train                       407  ...                              0.00
+            validation                   82  ...                              2.81
+            test                         92  ...                              2.25
+B           train                       393  ...                              0.00
+            validation                   70  ...                              2.47
+            test                        118  ...                              2.66
+
+[6 rows x 4 columns]
+
+========================================================================
+Ячейка 12
+Тип: markdown
+Номер выполнения: —
+### Технический раздел. Историческое построение B
+
+Эта ячейка воспроизводит исходный алгоритм с опечаткой `r"s+"`, исправленной в нормализации для анализа выше. Исторические ключи используются только здесь для сверки с зафиксированными назначениями.
+
+Строим 20 групповых фолдов с `random_state=42`. Выбираем три фолда для test, затем три из оставшихся для validation. Оценка тройки — средний квадрат отклонений доли всех карточек и долей каждого класса от 15%. При равенстве выбираем первую тройку по номерам фолдов. Остальные фолды образуют train.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 13
+Тип: code
+Номер выполнения: 6
+historical_groups = data["name"].str.strip().str.casefold().str.replace(r"s+", " ", regex=True)
+assert historical_groups.notna().all() and historical_groups.ne("").all()
+
+splitter = StratifiedGroupKFold(n_splits=20, shuffle=True, random_state=seed)
+folds = [held for _, held in splitter.split(data, labels, historical_groups)]
+fold_class_counts = np.array([
+    labels.iloc[held].value_counts().reindex(range(4), fill_value=0).to_numpy()
+    for held in folds
+])
+class_totals = fold_class_counts.sum(axis=0)
+
+def choose_holdout(available_folds, target):
+    def score(candidate):
+        counts = fold_class_counts[list(candidate)].sum(axis=0)
+        shares = np.r_[counts.sum() / len(data), counts / class_totals]
+        return np.mean((shares - target) ** 2), candidate
+
+    return min(combinations(available_folds, 3), key=score)
+
+all_folds = list(range(len(folds)))
+test_folds = choose_holdout(all_folds, 0.15)
+available = [i for i in all_folds if i not in test_folds]
+validation_folds = choose_holdout(available, 0.15)
+train_folds = [i for i in available if i not in validation_folds]
+historical_parts = {
+    part: np.concatenate([folds[i] for i in indices])
+    for part, indices in zip(parts, [train_folds, validation_folds, test_folds])
+}
+
+historical_assignment = pd.concat([
+    data.iloc[indices][["sku"]].assign(split=part)
+    for part, indices in historical_parts.items()
+]).sort_values("sku").reset_index(drop=True)
+pd.testing.assert_frame_equal(
+    historical_assignment, grouped_split, obj="Историческое разбиение B"
+)
+print(f"Исторический алгоритм воспроизвёл все {len(historical_assignment)} назначений SKU в B.")
+--- Сохранённые выводы ---
+[Вывод 1: stream]
+Исторический алгоритм воспроизвёл все 5053 назначений SKU в B.
+
+
+========================================================================
+Ячейка 14
+Тип: markdown
+Номер выполнения: —
+## 6. Сохранение разбиений
+
+Оба файла содержат столбцы `sku` и `split`. Случайное разбиение A сверяем с сохранённым CSV. Зафиксированное разбиение B проверено по исправленным ключам названий и сверено с результатом исторического алгоритма. Следующие ноутбуки используют эти файлы для присоединения назначений по SKU.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 15
+Тип: code
+Номер выполнения: 7
+random_assignment = random_rows[["sku", "split"]].sort_values("sku").reset_index(drop=True)
+pd.testing.assert_frame_equal(
+    random_assignment,
+    pd.read_csv(root / "data/splits/random_split.csv"),
+    obj="Назначения SKU в random_split.csv",
+)
+print(f"Случайное разбиение A совпало с CSV по всем {len(random_assignment)} SKU.")
+--- Сохранённые выводы ---
+[Вывод 1: stream]
+Случайное разбиение A совпало с CSV по всем 5053 SKU.
+
+
+========================================================================
+Ячейка 16
+Тип: markdown
+Номер выполнения: —
+## 7. Выводы
+
+В разбиении A получились 3537 карточек для обучения, 758 для дополнительной оценки и 758 для итоговой оценки. Доли классов популярности близки во всех трёх частях. В обоих разбиениях каждая карточка по SKU входит ровно в одну часть.
+
+В A есть общие нормализованные названия между выборками. В зафиксированном B таких пересечений нет при правильной нормализации. Случайное разбиение A и исторический алгоритм построения B воспроизвели сохранённые назначения SKU.
+--- Сохранённые выводы ---
+(нет)

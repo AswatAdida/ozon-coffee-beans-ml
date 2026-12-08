@@ -1,0 +1,538 @@
+Источник: notebooks/03_11_boosting_comparison.ipynb
+
+========================================================================
+Ячейка 1
+Тип: markdown
+Номер выполнения: —
+# 3.11. Сравнение градиентного бустинга
+
+Сопоставим классический Gradient Boosting, XGBoost и LightGBM на регрессии цены и классификации популярности. Работаем с train и validation эксперимента A. Это учебные эксперименты: ранее выбранная итоговая регрессия сохраняется, выбор итогового классификатора остаётся открытым.
+
+## 1. Данные, фолды и метрики
+
+Для регрессии берём 14 признаков и цель log1p(price). Применяем expm1 и отсечение снизу нулём до расчёта MAPE, MAE, RMSE и R². Для классификации берём 15 признаков и четыре класса популярности. Считаем F1-macro, Accuracy, Precision-macro, Recall-macro и ROC-AUC OvR macro.
+
+Основные оценки — MAPE и F1-macro. Для каждого CV-фолда заново обучаем древесную предобработку на его обучающей части. SD считаем с ddof=0. Время обучения включает предобработку, измеряется без предсказаний. Новые модели используют один поток обучения на CPU.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 2
+Тип: code
+Номер выполнения: —
+from pathlib import Path
+import json
+import sys
+from time import perf_counter
+
+from IPython.display import display
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from lightgbm import LGBMClassifier, LGBMRegressor
+from sklearn.ensemble import GradientBoostingClassifier, GradientBoostingRegressor
+from sklearn.metrics import (
+    accuracy_score, confusion_matrix, f1_score, mean_absolute_error,
+    mean_absolute_percentage_error, precision_score, r2_score, recall_score,
+    roc_auc_score, root_mean_squared_error,
+)
+from sklearn.model_selection import KFold, StratifiedKFold
+from sklearn.pipeline import Pipeline
+from xgboost import XGBClassifier, XGBRegressor
+
+root = Path.cwd()
+if root.name == "notebooks":
+    root = root.parent
+assert Path(sys.prefix).resolve() == (root / ".venv").resolve(), "Требуется проектное .venv"
+sys.path.insert(0, str(root))
+from src.preprocessing import make_tree_preprocessor, popularity_features, price_features
+
+reports = root / "reports"
+output_reports = reports
+figures = output_reports / "figures" / "boosting_comparison"
+seed = 42
+assignments = pd.read_csv(root / "data/splits/random_split.csv")
+assignments = assignments.loc[assignments["split"].isin(["train", "validation"])]
+assert assignments["sku"].is_unique
+
+dataset_path = root / "data/processed/coffee_beans_eda.csv"
+columns = ["sku", *popularity_features, "popularity_class"]
+data = pd.concat([
+    chunk.loc[chunk["sku"].isin(assignments["sku"])]
+    for chunk in pd.read_csv(dataset_path, usecols=columns, chunksize=1000)
+]).set_index("sku")
+assert data.index.is_unique
+train = data.loc[assignments.loc[assignments["split"].eq("train"), "sku"]]
+validation = data.loc[assignments.loc[assignments["split"].eq("validation"), "sku"]]
+assert (len(train), len(validation)) == (3537, 758)
+assert train.index.intersection(validation.index).empty
+classes = [0, 1, 2, 3]
+for part in (train, validation):
+    assert np.isfinite(part["price"]).all() and part["price"].gt(0).all()
+    assert set(part["popularity_class"]) == set(classes)
+
+features = {"price": price_features, "popularity": popularity_features}
+targets = {"price": "price", "popularity": "popularity_class"}
+task_labels = {"price": "Регрессия", "popularity": "Классификация"}
+primary_metrics = {"price": "MAPE, %", "popularity": "F1-macro"}
+folds = {
+    "price": list(KFold(n_splits=5, shuffle=True, random_state=seed).split(train)),
+    "popularity": list(StratifiedKFold(n_splits=5, shuffle=True, random_state=seed)
+                       .split(train, train["popularity_class"])),
+}
+plt.rcParams["font.family"] = "DejaVu Sans"
+figures.mkdir(parents=True, exist_ok=True)
+print(f"Train: {len(train)}, validation: {len(validation)}.")
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 3
+Тип: code
+Номер выполнения: —
+def train_target(task, actual, *, log_price=True):
+    return np.log1p(actual) if task == "price" and log_price else actual
+
+def predictions(model, frame, task, *, log_price=True):
+    prediction = model.predict(frame)
+    if task == "price":
+        if log_price:
+            prediction = np.expm1(prediction)
+        prediction = prediction.clip(min=0)
+    assert np.isfinite(prediction).all()
+    return prediction
+
+def main_score(task, actual, prediction):
+    if task == "price":
+        return 100 * mean_absolute_percentage_error(actual, prediction)
+    return f1_score(actual, prediction, labels=classes, average="macro", zero_division=0)
+
+def fit_model(model_type, params, task, frame, actual, *, log_price=True):
+    pipeline = Pipeline([("preprocessing", make_tree_preprocessor(task)),
+                         ("model", model_type(**params))])
+    start = perf_counter()
+    pipeline.fit(frame, train_target(task, actual, log_price=log_price))
+    return pipeline, perf_counter() - start
+
+def run_sweeps(algorithm, model_types, base, sweeps):
+    configurations, curves = [], []
+    for task, model_type in model_types.items():
+        X, y = train[features[task]], train[targets[task]]
+        cache = {}
+        for parameter, values in sweeps.items():
+            for value in values:
+                params = {**base, parameter: value}
+                key = json.dumps(params, sort_keys=True)
+                if key not in cache:
+                    train_scores, cv_scores, fit_times = [], [], []
+                    for fit_idx, cv_idx in folds[task]:
+                        fit_x, fit_y = X.iloc[fit_idx], y.iloc[fit_idx]
+                        model, seconds = fit_model(model_type, params, task, fit_x, fit_y)
+                        train_scores.append(main_score(task, fit_y, predictions(model, fit_x, task)))
+                        cv_scores.append(main_score(
+                            task, y.iloc[cv_idx], predictions(model, X.iloc[cv_idx], task)
+                        ))
+                        fit_times.append(seconds)
+                    row = {
+                        "algorithm": algorithm, "task": task,
+                        "configuration": f"{algorithm}/{task}/{len(cache) + 1}",
+                        "params": key, "is_base": params == base,
+                        "metric": primary_metrics[task], "folds": len(folds[task]),
+                        "train_mean": np.mean(train_scores), "cv_mean": np.mean(cv_scores),
+                        "cv_std": np.std(cv_scores, ddof=0), "mean_fit_seconds": np.mean(fit_times),
+                        "total_fit_seconds": np.sum(fit_times),
+                    }
+                    cache[key] = row
+                    configurations.append(row)
+                curves.append({"parameter": parameter, "value": value, **cache[key]})
+    return pd.DataFrame(configurations), pd.DataFrame(curves)
+
+def plot_sweeps(curves, title, filename):
+    parameters = curves["parameter"].unique()
+    fig, axes = plt.subplots(2, len(parameters), figsize=(4.5 * len(parameters), 6.5),
+                             squeeze=False, layout="constrained")
+    for row, task in zip(axes, task_labels):
+        for ax, parameter in zip(row, parameters):
+            selected = curves.loc[curves["task"].eq(task) & curves["parameter"].eq(parameter)]
+            x = np.arange(len(selected))
+            ax.plot(x, selected["train_mean"], "o-", label="Train")
+            ax.errorbar(x, selected["cv_mean"], yerr=selected["cv_std"], fmt="o-",
+                        capsize=3, label="CV, среднее ± SD")
+            ax.set(xticks=x, xticklabels=[f"{v:g}" for v in selected["value"]],
+                   title=f"{task_labels[task]} · {parameter}", ylabel=primary_metrics[task])
+            ax.legend()
+    fig.suptitle(title)
+    fig.savefig(figures / filename, dpi=200)
+    plt.show()
+    plt.close(fig)
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 4
+Тип: markdown
+Номер выполнения: —
+## 2. Классический Gradient Boosting
+
+Ансамбль добавляет дерево $h_m$ к текущему прогнозу: $F_m(x)=F_{m-1}(x)+\eta h_m(x)$. Дерево учится приближать антиградиент потерь $-\partial \ell(y_i,F(x_i))/\partial F(x_i)$ в текущих прогнозах. Для квадратичной ошибки с множителем $1/2$ это остаток $y_i-F(x_i)$. В многоклассовой задаче обновляются оценки классов по log loss.
+
+Learning rate $\eta$ задаёт размер шага. При меньшем шаге может потребоваться больше деревьев. В bagging деревья строятся независимо и усредняются. Здесь очередное дерево зависит от ошибок уже построенного ансамбля.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 5
+Тип: code
+Номер выполнения: —
+gb_types = {"price": GradientBoostingRegressor, "popularity": GradientBoostingClassifier}
+gb_base = dict(n_estimators=200, learning_rate=0.1, max_depth=3, random_state=seed)
+gb_grid = {
+    "n_estimators": [50, 100, 200, 300],
+    "learning_rate": [0.01, 0.05, 0.1, 0.2],
+    "max_depth": [2, 3, 5],
+}
+gb_results, gb_curves = run_sweeps("Gradient Boosting", gb_types, gb_base, gb_grid)
+display(gb_results.drop(columns="params").round(4))
+plot_sweeps(gb_curves, "Классический Gradient Boosting", "01_gradient_boosting_train_cv.png")
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 6
+Тип: markdown
+Номер выполнения: —
+## 3. XGBoost
+
+Второпорядочное приближение функции потерь использует градиенты $g_i$ и гессианы $h_i$. Регуляризация дерева $\Omega(f)=\gamma T+\tfrac12\lambda\sum_j w_j^2$ штрафует число листьев $T$ и их веса $w_j$. Для разделения узла с суммами $G=\sum g_i$ и $H=\sum h_i$ используем величину
+
+$$
+\mathrm{Gain}=\tfrac12\left[
+\frac{G_L^2}{H_L+\lambda}+\frac{G_R^2}{H_R+\lambda}
+-\frac{G^2}{H+\lambda}\right]-\gamma.
+$$
+
+Gamma задаёт минимальный выигрыш от разделения, reg_lambda сжимает веса листьев, max_depth ограничивает число уровней. С tree_method="hist" пороги ищутся по гистограммам. В регрессии потери и Gain вычисляются на логарифмах цены, поэтому значения gamma зависят от масштаба этой задачи.
+
+Подаём разреженный выход общего Pipeline. Отсутствующие элементы CSR, включая нули one-hot, XGBoost обрабатывает как пропуски при ветвлении.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 7
+Тип: code
+Номер выполнения: —
+xgb_types = {"price": XGBRegressor, "popularity": XGBClassifier}
+xgb_base = dict(n_estimators=200, learning_rate=0.1, max_depth=6, gamma=0, reg_lambda=1,
+                tree_method="hist", random_state=seed, n_jobs=1)
+xgb_grid = {"max_depth": [3, 6, 9], "gamma": [0, 1, 5], "reg_lambda": [0, 1, 10, 100]}
+xgb_results, xgb_curves = run_sweeps("XGBoost", xgb_types, xgb_base, xgb_grid)
+display(xgb_results.drop(columns="params").round(4))
+plot_sweeps(xgb_curves, "XGBoost", "02_xgboost_train_cv.png")
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 8
+Тип: markdown
+Номер выполнения: —
+## 4. LightGBM
+
+Числовые признаки разбиваются на интервалы. В каждом интервале агрегируются статистики $G_b=\sum_{i\in b}g_i$ и $H_b=\sum_{i\in b}h_i$, чтобы оценивать пороги по компактной гистограмме.
+
+Leaf-wise выбирает следующий лист с наибольшим выигрышем. Level-wise расширяет дерево по уровням. Leaf-wise может создавать глубокие ветви, поэтому проверяем num_leaves, верхнюю границу числа листьев, и min_child_samples, минимальное число карточек в дочернем листе.
+
+GOSS сохраняет объекты с большими по модулю градиентами и случайно отбирает часть объектов с малыми градиентами. Вклад последних перевзвешивается, чтобы приблизить статистики полной выборки. В этом эксперименте используем стандартный режим gbdt, GOSS отдельно не проверяем.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 9
+Тип: code
+Номер выполнения: —
+lgb_types = {"price": LGBMRegressor, "popularity": LGBMClassifier}
+lgb_base = dict(n_estimators=200, learning_rate=0.1, num_leaves=31, min_child_samples=20,
+                max_depth=-1, random_state=seed, n_jobs=1, verbosity=-1,
+                deterministic=True, force_col_wise=True)
+lgb_grid = {"num_leaves": [7, 15, 31, 63], "min_child_samples": [5, 10, 20, 50]}
+lgb_results, lgb_curves = run_sweeps("LightGBM", lgb_types, lgb_base, lgb_grid)
+display(lgb_results.drop(columns="params").round(4))
+plot_sweeps(lgb_curves, "LightGBM", "03_lightgbm_train_cv.png")
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 10
+Тип: markdown
+Номер выполнения: —
+## 5. Выбор проверенных конфигураций и оценка на validation
+
+Выбираем одну реально проверенную конфигурацию каждого алгоритма на задачу: минимум CV MAPE или максимум CV F1-macro. При равенстве берём первую конфигурацию в порядке сетки. Обучаем выбранные модели на полном train. Вероятности классификации сохраняем в порядке классов 0, 1, 2, 3.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 11
+Тип: code
+Номер выполнения: —
+configurations = pd.concat([gb_results, xgb_results, lgb_results], ignore_index=True)
+assert not configurations.duplicated(["algorithm", "task", "params"]).any()
+winner_indices = [
+    rows["cv_mean"].idxmin() if task == "price" else rows["cv_mean"].idxmax()
+    for (_, task), rows in configurations.groupby(["algorithm", "task"], sort=False)
+]
+best = configurations.loc[winner_indices].reset_index(drop=True)
+model_types = {"Gradient Boosting": gb_types, "XGBoost": xgb_types, "LightGBM": lgb_types}
+
+def regression_metrics(actual, prediction):
+    return {
+        "mape_pct": main_score("price", actual, prediction),
+        "mae_rub": mean_absolute_error(actual, prediction),
+        "rmse_rub": root_mean_squared_error(actual, prediction),
+        "r2": r2_score(actual, prediction),
+    }
+
+def classification_metrics(actual, prediction, probabilities):
+    return {
+        "f1_macro": main_score("popularity", actual, prediction),
+        "accuracy": accuracy_score(actual, prediction),
+        "precision_macro": precision_score(actual, prediction, labels=classes, average="macro", zero_division=0),
+        "recall_macro": recall_score(actual, prediction, labels=classes, average="macro", zero_division=0),
+        "roc_auc_ovr_macro": roc_auc_score(actual, probabilities, labels=classes,
+                                          multi_class="ovr", average="macro"),
+    }
+
+result_rows, prediction_tables, matrices = [], [], {}
+for row in best.itertuples(index=False):
+    algorithm, task = row.algorithm, row.task
+    X, y = train[features[task]], train[targets[task]]
+    X_val, y_val = validation[features[task]], validation[targets[task]]
+    model, fit_seconds = fit_model(model_types[algorithm][task], json.loads(row.params), task, X, y)
+    predicted = predictions(model, X_val, task)
+    output = pd.DataFrame({
+        "sku": y_val.index, "algorithm": algorithm, "task": task, "configuration": row.configuration,
+        "target_scale": "log1p(price)" if task == "price" else "popularity_class",
+        "actual": y_val.to_numpy(), "prediction": predicted,
+    })
+    if task == "price":
+        scores = regression_metrics(y_val, predicted)
+    else:
+        probabilities = model.predict_proba(X_val)
+        assert np.array_equal(model.classes_, classes)
+        assert np.isfinite(probabilities).all()
+        np.testing.assert_allclose(probabilities.sum(axis=1), 1, atol=1e-6)
+        for c in classes:
+            output[f"proba_{c}"] = probabilities[:, c]
+        scores = classification_metrics(y_val, predicted, probabilities)
+        matrices[algorithm] = confusion_matrix(y_val, predicted, labels=classes, normalize="true")
+    result_rows.append({
+        "algorithm": algorithm, "task": task, "configuration": row.configuration,
+        "target_scale": output["target_scale"].iloc[0], "source": "03_11",
+        "cv_mean": row.cv_mean, "cv_std": row.cv_std, "fit_seconds": fit_seconds, **scores,
+    })
+    prediction_tables.append(output)
+
+new_results = pd.DataFrame(result_rows)
+display(best[["algorithm", "task", "params", "cv_mean", "cv_std"]].round(4))
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 12
+Тип: markdown
+Номер выполнения: —
+## 6. Отдельный опыт: функция потерь на исходной цене
+
+Обе модели Gradient Boosting обучаются на рублях при одинаковых базовых гиперпараметрах. Квадратичная потеря $(y-\hat y)^2$ усиливает вклад крупных ошибок. Абсолютная потеря $|y-\hat y|$ растёт линейно. Сравним MAPE, MAE и RMSE на validation. Этот опыт не участвует в выборе основной конфигурации по CV.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 13
+Тип: code
+Номер выполнения: —
+loss_rows = []
+for loss in ("squared_error", "absolute_error"):
+    model, seconds = fit_model(
+        GradientBoostingRegressor, {**gb_base, "loss": loss}, "price",
+        train[price_features], train["price"], log_price=False,
+    )
+    predicted = predictions(model, validation[price_features], "price", log_price=False)
+    actual = validation["price"]
+    loss_rows.append({"loss": loss, "fit_seconds": seconds, **regression_metrics(actual, predicted)})
+    prediction_tables.append(pd.DataFrame({
+        "sku": actual.index, "algorithm": "Gradient Boosting", "task": "price",
+        "configuration": loss, "target_scale": "price", "actual": actual.to_numpy(),
+        "prediction": predicted,
+    }))
+
+loss_comparison = pd.DataFrame(loss_rows)
+display(loss_comparison.round(4))
+fig, axes = plt.subplots(1, 3, figsize=(10, 4), layout="constrained")
+for ax, column, label in zip(axes, ("mape_pct", "mae_rub", "rmse_rub"), ("MAPE, %", "MAE, ₽", "RMSE, ₽")):
+    loss_comparison.plot.bar(x="loss", y=column, ax=ax, legend=False, rot=15)
+    ax.set(title=label, xlabel="")
+fig.suptitle("Функции потерь Gradient Boosting · исходная цена")
+fig.savefig(figures / "04_gradient_boosting_loss.png", dpi=200)
+plt.show()
+plt.close(fig)
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 14
+Тип: markdown
+Номер выполнения: —
+## 7. Сравнение с прежними ансамблями и baseline
+
+Подключаем сохранённые оценки исходных и настроенных RF и CatBoost из 03_06 и 03_07 и результаты Dummy из baseline. Для классификации вычисляем ROC-AUC из сохранённых вероятностей по тем же SKU. Для Dummy вероятности постоянны, поэтому ROC-AUC равна 0,5. У регрессионных Dummy прежней CV нет.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 15
+Тип: code
+Номер выполнения: —
+historical_rows = []
+reg_reference = pd.read_csv(reports / "price_regression_tuning_validation.csv")
+for row in reg_reference.loc[reg_reference["variant"].isin(["rf_raw", "rf_log", "catboost"])].itertuples():
+    algorithm = "CatBoost" if row.variant == "catboost" else "Random Forest"
+    scale = "price" if row.variant == "rf_raw" else "log1p(price)"
+    historical_rows.append({
+        "algorithm": algorithm, "task": "price",
+        "configuration": f"{row.variant}/{row.configuration}", "target_scale": scale,
+        "source": "03_06", "cv_mean": row.cv_mape_pct, "cv_std": row.cv_std_pp,
+        "mape_pct": row.mape_pct, "mae_rub": row.mae_rub, "rmse_rub": row.rmse_rub, "r2": row.r2,
+    })
+
+reg_baseline = pd.read_csv(reports / "baseline_regression.csv")
+for row in reg_baseline.itertuples():
+    historical_rows.append({
+        "algorithm": "DummyRegressor", "task": "price", "configuration": row.strategy,
+        "target_scale": "price", "source": "03_03", "mape_pct": row.mape_pct,
+        "mae_rub": row.mae_rub, "rmse_rub": row.rmse_rub, "r2": row.r2,
+    })
+
+cls_reference = pd.read_csv(reports / "popularity_classification_tuning_validation.csv")
+original_probabilities = pd.read_csv(reports / "popularity_classification_predictions.csv").set_index("sku")
+tuned_probabilities = pd.read_csv(reports / "popularity_classification_tuning_predictions.csv")
+actual_classes = validation["popularity_class"]
+for row in cls_reference.itertuples():
+    if row.version == "baseline":
+        auc = 0.5
+    else:
+        if row.version == "исходный":
+            name = "RandomForestClassifier" if row.family == "Random Forest" else "CatBoostClassifier"
+            csv = original_probabilities
+            columns = [f"{name}_proba_{c}" for c in classes]
+        else:
+            csv = tuned_probabilities.loc[tuned_probabilities["model"].eq(row.family)].set_index("sku")
+            columns = [f"proba_{c}" for c in classes]
+        ordered = csv.loc[actual_classes.index]
+        assert ordered.index.is_unique
+        np.testing.assert_array_equal(ordered["actual_class"], actual_classes)
+        auc = roc_auc_score(actual_classes, ordered[columns], labels=classes,
+                            multi_class="ovr", average="macro")
+    historical_rows.append({
+        "algorithm": row.family, "task": "popularity", "configuration": row.version,
+        "target_scale": "popularity_class", "source": "03_07",
+        "cv_mean": row.cv_f1, "cv_std": row.cv_std, "f1_macro": row.validation_f1,
+        "accuracy": row.accuracy, "precision_macro": row.precision_macro,
+        "recall_macro": row.recall_macro, "roc_auc_ovr_macro": auc,
+    })
+
+comparison = pd.concat([new_results, pd.DataFrame(historical_rows)], ignore_index=True)
+for task, primary in [("price", "mape_pct"), ("popularity", "f1_macro")]:
+    table = comparison.loc[comparison["task"].eq(task)].dropna(axis=1, how="all")
+    display(table.sort_values(primary, ascending=task == "price").reset_index(drop=True).round(4))
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 16
+Тип: markdown
+Номер выполнения: —
+## 8. Сопоставление качества, времени и ошибок
+
+CV считается внутри train. Validation оценивает модели после обучения на полном train. Время сравниваем двумя способами. Сначала берём среднее по одинаковым CV-фолдам для базовых конфигураций с 200 деревьями, затем показываем итоговый fit выбранных конфигураций на полном train. Число деревьев у победителей может различаться. В нормированных матрицах строка соответствует фактическому классу и показывает доли прогнозов по столбцам.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 17
+Тип: code
+Номер выполнения: —
+for task, primary, filename in [
+    ("price", "mape_pct", "05_regression_cv_validation.png"),
+    ("popularity", "f1_macro", "06_classification_cv_validation.png"),
+]:
+    ensemble = comparison.loc[comparison["task"].eq(task) &
+                              ~comparison["algorithm"].str.startswith("Dummy")].copy()
+    ensemble["label"] = ensemble["algorithm"]
+    historical = ensemble["source"].ne("03_11")
+    ensemble.loc[historical, "label"] += " · " + ensemble.loc[historical, "configuration"]
+    ax = ensemble.set_index("label")[["cv_mean", primary]].rename(
+        columns={"cv_mean": "CV", primary: "Validation"}
+    ).plot.barh(figsize=(9, 5))
+    ax.set(title=task_labels[task], xlabel=primary_metrics[task], ylabel="")
+    ax.invert_yaxis()
+    ax.figure.tight_layout()
+    ax.figure.savefig(figures / filename, dpi=200)
+    plt.show()
+    plt.close(ax.figure)
+
+base_times = configurations.loc[configurations["is_base"]].pivot(
+    index="algorithm", columns="task", values="mean_fit_seconds",
+)
+refit_times = new_results.pivot(index="algorithm", columns="task", values="fit_seconds")
+fig, axes = plt.subplots(1, 2, figsize=(11, 4), layout="constrained")
+for ax, table, title in zip(axes, (base_times, refit_times),
+                           ("Базовые конфигурации · среднее CV", "Выбранные конфигурации · полный train")):
+    table.rename(columns=task_labels).plot.bar(ax=ax, rot=0)
+    ax.set(title=title, ylabel="Время обучения, с", xlabel="")
+fig.savefig(figures / "07_refit_time.png", dpi=200)
+plt.show()
+plt.close(fig)
+
+fig, axes = plt.subplots(1, 3, figsize=(12, 4), layout="constrained")
+for ax, (algorithm, matrix) in zip(axes, matrices.items()):
+    heatmap = ax.imshow(matrix, vmin=0, vmax=1, cmap="Blues")
+    for i, j in np.ndindex(matrix.shape):
+        ax.text(j, i, f"{matrix[i, j]:.2f}", ha="center", va="center",
+                color="white" if matrix[i, j] > 0.55 else "black")
+    ax.set(title=algorithm, xlabel="Предсказанный класс", ylabel="Истинный класс",
+           xticks=classes, yticks=classes)
+fig.colorbar(heatmap, ax=axes, label="Доля внутри истинного класса")
+fig.savefig(figures / "08_normalized_confusion_matrices.png", dpi=200)
+plt.show()
+plt.close(fig)
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 18
+Тип: markdown
+Номер выполнения: —
+## 9. Сохранение и выводы
+
+Сопоставьте разрыв train/CV, положение выбранной конфигурации на кривых и оценку validation. Различия времени относятся к этим реализациям и настройкам на данном компьютере. Сравнение функций потерь на рублях остаётся отдельной диагностикой. Все построчные прогнозы относятся к validation и включают выбранные новые модели и две конфигурации диагностики потерь.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 19
+Тип: code
+Номер выполнения: —
+validation_predictions = pd.concat(prediction_tables, ignore_index=True)
+assert len(validation_predictions) == 8 * len(validation)
+assert not validation_predictions.duplicated(["sku", "task", "algorithm", "configuration"]).any()
+for name, table in {
+    "boosting_cv_configurations.csv": configurations,
+    "boosting_best_parameters.csv": best,
+    "boosting_validation_metrics.csv": comparison,
+    "boosting_validation_predictions.csv": validation_predictions,
+    "boosting_loss_comparison.csv": loss_comparison,
+}.items():
+    table.to_csv(output_reports / name, index=False)
+print(f"Уникальных конфигураций: {len(configurations)}. CV-обучений: {configurations['folds'].sum()}.")
+--- Сохранённые выводы ---
+(нет)

@@ -1,0 +1,14 @@
+task,feature,builtin_method,builtin_importance,permutation_mean,permutation_sd,builtin_rank,permutation_rank,permutation_minus_builtin_rank,source
+regression,weight_g_actual,MDI,0.5762757718967627,47.952320529147975,2.218971303975071,1,1,0,reports/feature_importance_comparison.csv
+regression,brand,MDI,0.1808007238559758,7.625264852749119,0.5414601489060904,2,2,0,reports/feature_importance_comparison.csv
+regression,manufacturer_country,MDI,0.048026754798890195,6.472631587274401,0.39487701446718665,3,3,0,reports/feature_importance_comparison.csv
+regression,max_temperature,MDI,0.023660451772655168,2.6302947182430008,0.3496183898265048,6,4,-2,reports/feature_importance_comparison.csv
+regression,origin_group,MDI,0.04449414290024623,2.5452873533992744,0.1593672455887193,4,5,1,reports/feature_importance_comparison.csv
+regression,shelf_life_days,MDI,0.02902851627275015,2.392270696689395,0.2510227336838721,5,6,1,reports/feature_importance_comparison.csv
+classification,brand,PredictionValuesChange,48.24015854680415,0.4169128918953848,0.014667032002929379,1,1,0,reports/feature_importance_comparison.csv
+classification,roast_group,PredictionValuesChange,6.792234961536492,0.015195160179173346,0.0049693860636947675,5,2,-3,reports/feature_importance_comparison.csv
+classification,price,PredictionValuesChange,8.272950823404127,0.012512712025215528,0.008031305223339462,3,3,0,reports/feature_importance_comparison.csv
+classification,min_temperature,PredictionValuesChange,1.7384670598819159,0.008184397907447011,0.00375751458343488,10,4,-6,reports/feature_importance_comparison.csv
+classification,bean_composition,PredictionValuesChange,4.320839514222071,0.008081451451590805,0.004746479417038704,7,5,-2,reports/feature_importance_comparison.csv
+classification,origin_group,PredictionValuesChange,6.864586249062302,0.00670179194358535,0.005250059447202588,4,6,2,reports/feature_importance_comparison.csv
+classification,manufacturer_country,PredictionValuesChange,9.060937765316844,-0.00018201574035361378,0.007606354048102038,2,12,10,reports/feature_importance_comparison.csv

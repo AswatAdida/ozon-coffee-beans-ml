@@ -1,0 +1,185 @@
+commit_group	path	publication_note
+research	notebooks/03_01_data_preparation.ipynb	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	notebooks/03_02_preprocessing.ipynb	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	notebooks/03_03_baseline.ipynb	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	notebooks/03_04_price_regression.ipynb	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	notebooks/03_05_popularity_classification.ipynb	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	notebooks/03_10_tree_and_bagging_analysis.ipynb	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	notebooks/03_11_boosting_comparison.ipynb	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	notebooks/03_12_popularity_classification_final.ipynb	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	notebooks/03_13_robustness_analysis.ipynb	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	notebooks/03_14_reviews_sensitivity.ipynb	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	notebooks/03_15_learning_curves.ipynb	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	notebooks/03_16_feature_importance.ipynb	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	notebooks/03_17_final_summary.ipynb	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/bagging_bias_variance.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/bagging_bias_variance_by_sku.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/bagging_oob_comparison.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/bagging_parameter_curves.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/baseline_regression.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/boosting_best_parameters.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/boosting_cv_configurations.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/boosting_loss_comparison.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/boosting_validation_metrics.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/boosting_validation_predictions.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/classification_all_candidates.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/classification_model_comparison.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/feature_importance_comparison.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/feature_importance_permutation_repeats.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/feature_importance_random_forest_transformed.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/feature_importance_validation_baselines.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/bagging_analysis/bias_variance_components.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/bagging_analysis/bootstrap_prediction_std.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/bagging_analysis/max_features_train_cv.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/bagging_analysis/max_samples_train_cv.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/bagging_analysis/n_estimators_train_cv.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/boosting_comparison/01_gradient_boosting_train_cv.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/boosting_comparison/02_xgboost_train_cv.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/boosting_comparison/03_lightgbm_train_cv.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/boosting_comparison/04_gradient_boosting_loss.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/boosting_comparison/05_regression_cv_validation.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/boosting_comparison/06_classification_cv_validation.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/boosting_comparison/07_refit_time.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/boosting_comparison/08_normalized_confusion_matrices.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/classification_course/01_logistic_c_f1.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/classification_course/02_knn_neighbors_f1.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/classification_course/03_tree_depth_f1.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/classification_course/04_original_tree_first_levels.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/classification_course/05_catboost_roc_ovr.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/classification_final/01_test_f1_macro.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/classification_final/02_cv_validation_test_f1.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/classification_final/03_best_algorithms_test_metrics.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/classification_final/04_catboost_confusion_counts.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/classification_final/05_catboost_confusion_normalized.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/classification_final/06_top_three_confusion_matrices.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/classification_final/07_top_three_f1_by_class.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/classification_final/08_catboost_roc_ovr.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/classification_final/09_catboost_class_distance.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/classification_final/10_original_vs_tuned.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/feature_importance/classification_builtin.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/feature_importance/classification_permutation.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/feature_importance/regression_builtin.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/feature_importance/regression_permutation.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/final_summary/01_cv_algorithm_comparison.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/final_summary/02_robustness_key_metrics.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/final_summary/03_top_permutation_importance.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/learning_curves/popularity_catboost.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/learning_curves/popularity_cv_comparison.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/learning_curves/popularity_rf_tuned.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/learning_curves/popularity_tree.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/learning_curves/price_catboost_log.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/learning_curves/price_cv_comparison.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/learning_curves/price_rf_log.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/learning_curves/price_tree.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/regression/decision_tree_first_levels.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/regression/regularization_coefficient_norms.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/regression/regularization_train_cv_mape.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/regression/tree_depth_train_cv_mape.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/regression/validation_actual_vs_predicted_full.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/regression/validation_actual_vs_predicted_zoom.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/regression/validation_residuals_zoom.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/regression/validation_target_scale_metrics.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/reviews_sensitivity/01_class_distribution.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/reviews_sensitivity/02_scenario_metrics.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/reviews_sensitivity/03_f1_by_class.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/reviews_sensitivity/04_confusion_a2_a3.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/robustness/01_regression_metrics_ab.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/robustness/02_classification_metrics_ab.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/robustness/03_catboost_confusion_ab.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/robustness/04_f1_by_class_ab.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/robustness/05_test_target_distributions.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/figures/robustness/06_a_errors_by_name_familiarity.png	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_bagging_bias_variance.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_bagging_oob.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_bagging_parameter_curves.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_boosting_best_cv.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_boosting_loss.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_classification_best_cv.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_classification_error_examples.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_classification_error_summary.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_classification_per_class.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_classification_test.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_feature_importance_top.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_learning_curve_endpoints.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_regression_best_cv.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_regression_candidates.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_regression_error_by_price_band.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_regression_error_summary.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_regression_largest_errors.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_regression_test.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_regression_without_cv.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_reviews_a3_minus_a2.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_reviews_sensitivity.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_reviews_transitions.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_robustness_ab.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_robustness_name_and_brand.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_tree_depth_classification.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_tree_depth_regression.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/final_summary_tuning_effect.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/learning_curves_by_fold.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/learning_curves_pilot.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/learning_curves_summary.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/popularity_classification_course_comparison.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/popularity_classification_final_error_examples.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/popularity_classification_final_error_summary.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/popularity_classification_final_metrics.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/popularity_classification_final_per_class.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/popularity_classification_final_predictions.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/popularity_classification_knn.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/popularity_classification_logistic_c.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/popularity_classification_tree_depth.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/price_regression_cv.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/price_regression_predictions.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/price_regression_regularization.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/price_regression_tree_depth.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/price_regression_validation.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/reviews_sensitivity_a3_minus_a2.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/reviews_sensitivity_class_distribution.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/reviews_sensitivity_confusion.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/reviews_sensitivity_metrics.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/reviews_sensitivity_missing_summary.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/reviews_sensitivity_paired_predictions.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/reviews_sensitivity_per_class.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/reviews_sensitivity_predictions.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/reviews_sensitivity_transition_summary.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/robustness_classification_metrics.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/robustness_classification_predictions.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/robustness_name_overlap_analysis.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/robustness_regression_metrics.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	reports/robustness_regression_predictions.csv	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	review_exports/03_01_data_preparation_review.txt	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	review_exports/03_02_preprocessing_review.txt	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	review_exports/03_03_baseline_review.txt	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	review_exports/03_04_price_regression_review.txt	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	review_exports/03_05_popularity_classification_review.txt	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	review_exports/03_06_price_regression_tuning_review.txt	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	review_exports/03_07_popularity_classification_tuning_review.txt	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	review_exports/03_08_price_regression_final_review.txt	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	review_exports/03_10_tree_and_bagging_analysis_review.txt	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	review_exports/03_11_boosting_comparison_review.txt	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	review_exports/03_12_popularity_classification_final_review.txt	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	review_exports/03_13_robustness_analysis_review.txt	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	review_exports/03_14_reviews_sensitivity_review.txt	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	review_exports/03_15_learning_curves_review.txt	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	review_exports/03_16_feature_importance_review.txt	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	review_exports/03_17_final_summary_review.txt	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+research	review_exports/classification_selection_review.txt	исследовательские данные, код экспериментов, результаты и обязательные TXT-экспорты
+models	models/catboost_tuned.cbm	зафиксированные артефакты и воспроизводимый интерфейс предсказаний
+models	models/metadata.json	зафиксированные артефакты и воспроизводимый интерфейс предсказаний
+models	models/rf_log_tuned.joblib	зафиксированные артефакты и воспроизводимый интерфейс предсказаний
+models	reports/final_model_roundtrip_review.md	зафиксированные артефакты и воспроизводимый интерфейс предсказаний
+models	src/inference.py	зафиксированные артефакты и воспроизводимый интерфейс предсказаний
+models	src/train_final_models.py	зафиксированные артефакты и воспроизводимый интерфейс предсказаний
+service	.streamlit/config.toml	локальное приложение, статический каталог и автоматические проверки
+service	app.py	локальное приложение, статический каталог и автоматические проверки
+service	app_data/service_catalog.json	локальное приложение, статический каталог и автоматические проверки
+service	src/build_service_catalog.py	локальное приложение, статический каталог и автоматические проверки
+service	tests/test_streamlit_app.py	локальное приложение, статический каталог и автоматические проверки
+docs	.gitignore	инструкции, словарь данных, зависимости и правила проекта
+docs	AGENTS.md	инструкции, словарь данных, зависимости и правила проекта
+docs	README.md	инструкции, словарь данных, зависимости и правила проекта
+docs	docs/data_dictionary.md	инструкции, словарь данных, зависимости и правила проекта
+docs	requirements-ml.txt	инструкции, словарь данных, зависимости и правила проекта
+docs	requirements-parsing.txt	инструкции, словарь данных, зависимости и правила проекта
+docs	requirements.txt	инструкции, словарь данных, зависимости и правила проекта
+docs	docs/publication_file_manifest.tsv	точный список публикуемых файлов по тематическим коммитам

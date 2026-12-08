@@ -1,0 +1,556 @@
+Источник: notebooks/03_14_reviews_sensitivity.ipynb
+
+========================================================================
+Ячейка 1
+Тип: markdown
+Номер выполнения: —
+# 3.14. Чувствительность классификации к заполнению пропусков числа отзывов
+
+Используем разбиение A и зафиксированный CatBoost из 03.12. A1 оценивает сохранённые
+предсказания на полном test, A2 — те же предсказания на test без карточек с
+`reviews_was_missing`. A3 обучает тот же CatBoost на train + validation без отмеченных
+карточек и оценивает на тех же SKU, что A2. Сравнение A2 и A3 показывает изменение при
+исключении этих карточек из обучения. Сравнение A1 и A2 отражает изменение состава test.
+Число отзывов и флаг пропуска не входят в признаки. Классы остальных карточек сохранены.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 2
+Тип: markdown
+Номер выполнения: —
+## 1. Данные и проверка пропусков
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 3
+Тип: code
+Номер выполнения: 1
+import json
+from pathlib import Path
+import sys
+
+root = Path.cwd()
+if root.name == "notebooks":
+    root = root.parent
+assert Path(sys.prefix).resolve() == (root / ".venv").resolve(), "Выберите ядро проекта из .venv"
+sys.path.insert(0, str(root))
+
+from IPython.display import Markdown, display
+from catboost import CatBoostClassifier
+from joblib import cpu_count
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from sklearn.metrics import (
+    accuracy_score, classification_report, confusion_matrix, f1_score,
+    precision_score, recall_score, roc_auc_score,
+)
+from src.preprocessing import categorical_features, popularity_features, prepare_catboost, price_features
+
+sns.set_theme(style="whitegrid")
+reports = root / "reports"
+classes = [0, 1, 2, 3]
+target, missing = "popularity_class", "reviews_was_missing"
+assert len(popularity_features) == len(set(popularity_features)) == 15
+assert popularity_features == [*price_features, "price"]
+assert set(popularity_features).isdisjoint({target, missing, "reviews_count", "popularity_level"})
+columns = ["sku", *popularity_features, target, missing, "reviews_count"]
+data = pd.read_csv(root / "data/processed/coffee_beans_eda.csv", usecols=columns,
+                   dtype={"sku": "string"}).set_index("sku")
+split = pd.read_csv(root / "data/splits/random_split.csv", dtype={"sku": "string"})
+assert data.index.is_unique and split["sku"].is_unique and set(data.index) == set(split["sku"])
+assert data[missing].notna().all() and set(data[missing].unique()) == {True, False}
+flag = data[missing].astype(bool)
+assert flag.sum() == 50 and data.loc[flag, target].eq(0).all()
+assert data.loc[flag, "reviews_count"].eq(0).all()
+
+parts = {name: pd.Index(split.loc[split["split"].eq(name), "sku"]) for name in ("train", "validation", "test")}
+assert split["split"].value_counts().to_dict() == {"train": 3537, "validation": 758, "test": 758}
+missing_summary = pd.DataFrame([
+    {"split": name, "n_cards": len(skus), "missing_reviews": int(flag.loc[skus].sum()),
+     "flagged_class_0": int((flag.loc[skus] & data.loc[skus, target].eq(0)).sum())}
+    for name, skus in parts.items()
+])
+assert missing_summary["missing_reviews"].tolist() == [30, 8, 12]
+fit_full = parts["train"].append(parts["validation"])
+test_full = parts["test"]
+fit_filtered = fit_full[~flag.loc[fit_full].to_numpy()]
+test_filtered = test_full[~flag.loc[test_full].to_numpy()]
+assert (len(fit_full), len(fit_filtered), len(test_full), len(test_filtered)) == (4295, 4257, 758, 746)
+assert fit_full.intersection(test_full).empty
+for skus in (fit_full, fit_filtered, test_full, test_filtered):
+    labels = data.loc[skus, target]
+    assert labels.notna().all() and sorted(labels.unique()) == classes
+display(missing_summary)
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/plain ---
+        split  n_cards  missing_reviews  flagged_class_0
+0       train     3537               30               30
+1  validation      758                8                8
+2        test      758               12               12
+
+========================================================================
+Ячейка 4
+Тип: markdown
+Номер выполнения: —
+## 2. Сохранённые предсказания A1 и A2, новое обучение A3
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 5
+Тип: code
+Номер выполнения: 2
+configuration_id = "catboost_tuned"
+proba_cols = [f"proba_{label}" for label in classes]
+prediction_columns = ["actual_class", "predicted_class", *proba_cols]
+saved = pd.read_csv(reports / "popularity_classification_final_predictions.csv", dtype={"sku": "string"})
+a1 = saved.loc[saved["configuration_id"].eq(configuration_id)].set_index("sku")
+assert a1["is_final_model"].eq(True).all()
+assert a1.index.is_unique and set(a1.index) == set(test_full)
+a1 = a1.loc[test_full, prediction_columns]
+np.testing.assert_array_equal(a1["actual_class"], data.loc[test_full, target])
+a2 = a1.loc[test_filtered].copy()
+
+final_metrics = pd.read_csv(reports / "popularity_classification_final_metrics.csv").set_index("configuration_id")
+assert final_metrics.index.is_unique and final_metrics.loc[configuration_id, "is_final_model"]
+params = dict(depth=4, iterations=1000, learning_rate=0.1, l2_leaf_reg=3, random_seed=42,
+              verbose=False, allow_writing_files=False)
+assert json.loads(final_metrics.loc[configuration_id, "hyperparameters"]) == {
+    **params, "thread_count": "min(4, joblib.cpu_count())",
+}
+model = CatBoostClassifier(**params, thread_count=min(4, cpu_count()))
+X_fit = prepare_catboost(data.loc[fit_filtered, popularity_features], "popularity")
+X_test = prepare_catboost(data.loc[test_filtered, popularity_features], "popularity")
+assert X_fit.shape == (4257, 15) and X_test.shape == (746, 15)
+model.fit(X_fit, data.loc[fit_filtered, target].astype(int), cat_features=categorical_features)
+predicted = np.asarray(model.predict(X_test)).ravel()
+model_classes = np.asarray(model.classes_).tolist()
+assert sorted(model_classes) == classes and np.isin(predicted, classes).all()
+probability = np.asarray(model.predict_proba(X_test))
+assert probability.shape == (len(test_filtered), len(classes))
+a3 = pd.DataFrame({"actual_class": data.loc[test_filtered, target].astype(int),
+                   "predicted_class": predicted.astype(int)}, index=test_filtered)
+a3[proba_cols] = probability[:, [model_classes.index(label) for label in classes]]
+pd.testing.assert_index_equal(a2.index, a3.index)
+np.testing.assert_array_equal(a2["actual_class"], a3["actual_class"])
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 6
+Тип: markdown
+Номер выполнения: —
+## 3. Метрики и попарные изменения предсказаний
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 7
+Тип: code
+Номер выполнения: 3
+scenarios = {"A1": a1, "A2": a2, "A3": a3}
+macro = dict(labels=classes, average="macro", zero_division=0)
+metric_labels = {
+    "test_f1_macro": "F1-macro", "test_accuracy": "Accuracy", "test_precision_macro": "Precision-macro",
+    "test_recall_macro": "Recall-macro", "test_roc_auc_ovr_macro": "ROC-AUC macro OvR",
+}
+metrics_rows, class_rows, matrix_rows, prediction_blocks = [], [], [], []
+matrices = {}
+for scenario, frame in scenarios.items():
+    actual, predicted = frame["actual_class"], frame["predicted_class"]
+    probabilities = frame[proba_cols].to_numpy()
+    assert predicted.isin(classes).all()
+    assert np.isfinite(probabilities).all() and ((0 <= probabilities) & (probabilities <= 1)).all()
+    np.testing.assert_allclose(probabilities.sum(axis=1), 1.0, rtol=1e-6, atol=1e-8)
+    metrics_rows.append({
+        "scenario": scenario, "n_train": len(fit_filtered) if scenario == "A3" else len(fit_full),
+        "n_test": len(frame),
+        "test_f1_macro": f1_score(actual, predicted, **macro),
+        "test_accuracy": accuracy_score(actual, predicted),
+        "test_precision_macro": precision_score(actual, predicted, **macro),
+        "test_recall_macro": recall_score(actual, predicted, **macro),
+        "test_roc_auc_ovr_macro": roc_auc_score(actual, probabilities, labels=classes,
+                                                multi_class="ovr", average="macro"),
+    })
+    report = classification_report(actual, predicted, labels=classes, output_dict=True, zero_division=0)
+    for label in classes:
+        class_stats = report[str(label)]
+        class_rows.append({"scenario": scenario, "class": label, "precision": class_stats["precision"],
+                           "recall": class_stats["recall"], "f1": class_stats["f1-score"],
+                           "support": int(class_stats["support"])})
+    matrix = confusion_matrix(actual, predicted, labels=classes)
+    assert matrix.sum() == len(frame)
+    matrices[scenario] = pd.DataFrame(matrix, index=pd.Index(classes, name="Фактический класс"),
+                                      columns=pd.Index(classes, name="Предсказанный класс"))
+    matrix_rows.extend({"scenario": scenario, "actual_class": actual_class,
+                        "predicted_class": predicted_class, "count": matrix[actual_class, predicted_class]}
+                       for actual_class in classes for predicted_class in classes)
+    prediction_blocks.append(frame.assign(scenario=scenario).reset_index())
+
+metrics = pd.DataFrame(metrics_rows).set_index("scenario")
+per_class = pd.DataFrame(class_rows)
+confusion = pd.DataFrame(matrix_rows)
+predictions = pd.concat(prediction_blocks, ignore_index=True)
+assert len(predictions) == 758 + 746 + 746 and not predictions.duplicated(["scenario", "sku"]).any()
+metric_keys = list(metric_labels)
+np.testing.assert_allclose(metrics.loc["A1", metric_keys].to_numpy(dtype=float),
+                           final_metrics.loc[configuration_id, metric_keys].to_numpy(dtype=float),
+                           atol=1e-12, rtol=0)
+deltas = (metrics.loc["A3", metric_keys] - metrics.loc["A2", metric_keys]).rename("A3_minus_A2")
+
+paired = a2[["actual_class", "predicted_class"]].rename(columns={"predicted_class": "predicted_A2"})
+paired["predicted_A3"] = a3["predicted_class"]
+paired["changed"] = paired["predicted_A2"].ne(paired["predicted_A3"])
+correct_a2 = paired["predicted_A2"].eq(paired["actual_class"])
+correct_a3 = paired["predicted_A3"].eq(paired["actual_class"])
+paired["correctness_transition"] = np.select(
+    [correct_a2 & correct_a3, correct_a2 & ~correct_a3, ~correct_a2 & correct_a3],
+    ["correct_to_correct", "correct_to_wrong", "wrong_to_correct"], default="wrong_to_wrong",
+)
+transition_counts = paired["correctness_transition"].value_counts().reindex(
+    ["correct_to_correct", "correct_to_wrong", "wrong_to_correct", "wrong_to_wrong"], fill_value=0,
+)
+transition_summary = pd.concat([transition_counts, pd.Series({
+    "changed_predictions": int(paired["changed"].sum()),
+    "changed_wrong_to_wrong": int((paired["changed"] & ~correct_a2 & ~correct_a3).sum()),
+})]).rename("count").rename_axis("statistic").to_frame()
+transition_summary["share_of_paired_test"] = transition_summary["count"] / len(paired)
+assert transition_counts.sum() == len(paired)
+assert int(paired["changed"].sum()) == (
+    transition_counts["correct_to_wrong"] + transition_counts["wrong_to_correct"]
+    + transition_summary.loc["changed_wrong_to_wrong", "count"]
+)
+np.testing.assert_allclose(deltas["test_accuracy"],
+                           (correct_a3.sum() - correct_a2.sum()) / len(paired), atol=1e-12, rtol=0)
+display(metrics.round(6), deltas.to_frame().round(6), per_class.round(6), transition_summary.round(6))
+for scenario, matrix in matrices.items():
+    display(Markdown(f"**{scenario}**"), matrix)
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/plain ---
+          n_train  n_test  ...  test_recall_macro  test_roc_auc_ovr_macro
+scenario                   ...
+A1           4295     758  ...           0.767568                0.935659
+A2           4295     746  ...           0.768053                0.935902
+A3           4257     746  ...           0.755913                0.932598
+
+[3 rows x 7 columns]
+
+[Вывод 2: display_data]
+--- text/plain ---
+                        A3_minus_A2
+test_f1_macro             -0.012268
+test_accuracy             -0.012064
+test_precision_macro      -0.012644
+test_recall_macro         -0.012140
+test_roc_auc_ovr_macro    -0.003304
+
+[Вывод 3: display_data]
+--- text/plain ---
+   scenario  class  precision    recall        f1  support
+0        A1      0   0.730539  0.693182  0.711370      176
+1        A1      1   0.691919  0.665049  0.678218      206
+2        A1      2   0.808429  0.833992  0.821012      253
+3        A1      3   0.818182  0.878049  0.847059      123
+4        A2      0   0.716981  0.695122  0.705882      164
+5        A2      1   0.698980  0.665049  0.681592      206
+6        A2      2   0.814672  0.833992  0.824219      253
+7        A2      3   0.818182  0.878049  0.847059      123
+8        A3      0   0.693750  0.676829  0.685185      164
+9        A3      1   0.671498  0.674757  0.673123      206
+10       A3      2   0.829960  0.810277  0.820000      253
+11       A3      3   0.803030  0.861789  0.831373      123
+
+[Вывод 4: display_data]
+--- text/plain ---
+                        count  share_of_paired_test
+statistic
+correct_to_correct        544              0.729223
+correct_to_wrong           26              0.034853
+wrong_to_correct           17              0.022788
+wrong_to_wrong            159              0.213137
+changed_predictions        55              0.073727
+changed_wrong_to_wrong     12              0.016086
+
+[Вывод 5: display_data]
+--- text/plain ---
+<IPython.core.display.Markdown object>
+
+[Вывод 6: display_data]
+--- text/plain ---
+Предсказанный класс    0    1    2    3
+Фактический класс
+0                    122   39   13    2
+1                     30  137   30    9
+2                     12   17  211   13
+3                      3    5    7  108
+
+[Вывод 7: display_data]
+--- text/plain ---
+<IPython.core.display.Markdown object>
+
+[Вывод 8: display_data]
+--- text/plain ---
+Предсказанный класс    0    1    2    3
+Фактический класс
+0                    114   37   11    2
+1                     30  137   30    9
+2                     12   17  211   13
+3                      3    5    7  108
+
+[Вывод 9: display_data]
+--- text/plain ---
+<IPython.core.display.Markdown object>
+
+[Вывод 10: display_data]
+--- text/plain ---
+Предсказанный класс    0    1    2    3
+Фактический класс
+0                    111   43    8    2
+1                     29  139   28   10
+2                     16   18  205   14
+3                      4    7    6  106
+
+========================================================================
+Ячейка 8
+Тип: markdown
+Номер выполнения: —
+## 4. Графики
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 9
+Тип: code
+Номер выполнения: 4
+figures = reports / "figures" / "reviews_sensitivity"
+figures.mkdir(parents=True, exist_ok=True)
+
+def save_figure(fig, filename):
+    fig.tight_layout()
+    fig.savefig(figures / f"{filename}.png", dpi=200, bbox_inches="tight")
+    plt.show()
+    plt.close(fig)
+
+distribution_rows = []
+fig, axes = plt.subplots(1, 2, figsize=(11, 4))
+for ax, name, title, before, after in [
+    (axes[0], "train_validation", "Train + validation", fit_full, fit_filtered),
+    (axes[1], "test", "Test", test_full, test_filtered),
+]:
+    counts = pd.DataFrame({
+        "full": data.loc[before, target].value_counts(),
+        "filtered": data.loc[after, target].value_counts(),
+    }).reindex(classes, fill_value=0)
+    for subset in counts:
+        for label, count in counts[subset].items():
+            distribution_rows.append({"split": name, "subset": subset, "class": label,
+                                      "count": count, "share": count / counts[subset].sum()})
+    counts.rename(columns={"full": "Все карточки", "filtered": "После исключения"}).plot.bar(ax=ax, rot=0)
+    ax.set(title=title, xlabel="Класс популярности", ylabel="Количество карточек")
+class_distribution = pd.DataFrame(distribution_rows)
+save_figure(fig, "01_class_distribution")
+
+fig, ax = plt.subplots(figsize=(11, 5))
+metrics[metric_keys].rename(columns=metric_labels).T.plot.bar(ax=ax, rot=15)
+ax.set(xlabel="Метрика", ylabel="Значение на test", ylim=(0, 1))
+save_figure(fig, "02_scenario_metrics")
+
+fig, ax = plt.subplots(figsize=(8, 4))
+per_class.pivot(index="class", columns="scenario", values="f1").plot.bar(ax=ax, rot=0)
+ax.set(xlabel="Класс популярности", ylabel="F1 на test", ylim=(0, 1))
+save_figure(fig, "03_f1_by_class")
+
+fig, axes = plt.subplots(1, 2, figsize=(10, 4))
+vmax = max(matrices[scenario].to_numpy().max() for scenario in ("A2", "A3"))
+for ax, scenario in zip(axes, ("A2", "A3")):
+    sns.heatmap(matrices[scenario], annot=True, fmt="d", square=True, cmap="Blues", cbar=False,
+                vmin=0, vmax=vmax, ax=ax)
+    ax.set(title=scenario, xlabel="Предсказанный класс", ylabel="Фактический класс")
+save_figure(fig, "04_confusion_a2_a3")
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<Figure size 1100x400 with 2 Axes>
+
+[Вывод 2: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<Figure size 1100x500 with 1 Axes>
+
+[Вывод 3: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<Figure size 800x400 with 1 Axes>
+
+[Вывод 4: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<Figure size 1000x400 with 2 Axes>
+
+========================================================================
+Ячейка 10
+Тип: markdown
+Номер выполнения: —
+## 5. Сохранение и выводы
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 11
+Тип: code
+Номер выполнения: 5
+outputs = {
+    "missing_summary": missing_summary, "class_distribution": class_distribution,
+    "metrics": metrics.reset_index(), "a3_minus_a2": deltas.rename_axis("metric").reset_index(),
+    "per_class": per_class, "confusion": confusion, "predictions": predictions,
+    "paired_predictions": paired.reset_index(), "transition_summary": transition_summary.reset_index(),
+}
+for name, frame in outputs.items():
+    path = reports / f"reviews_sensitivity_{name}.csv"
+    frame.to_csv(path, index=False, encoding="utf-8")
+    print(f"{path.relative_to(root)} — {len(frame)} строк")
+
+f1_key = "test_f1_macro"
+class_f1 = per_class.pivot(index="class", columns="scenario", values="f1")
+change_by_class = class_f1["A3"] - class_f1["A2"]
+summary = [
+    f"**На одинаковых {len(paired)} карточках** F1-macro составил "
+    f"{metrics.loc['A2', f1_key]:.6f} для A2 и {metrics.loc['A3', f1_key]:.6f} для A3 "
+    f"(Δ A3 − A2 {deltas[f1_key]:+.6f}). "
+    f"Изменения F1 по классам 0–3: {', '.join(f'{value:+.6f}' for value in change_by_class)}.",
+    f"Изменились {paired['changed'].sum()} предсказаний. "
+    f"Верные стали ошибочными у {transition_counts['correct_to_wrong']} карточек, "
+    f"ошибочные стали верными у {transition_counts['wrong_to_correct']}.",
+    f"У A1 F1-macro {metrics.loc['A1', f1_key]:.6f}. Переход A1 → A2 исключает "
+    f"{len(a1) - len(a2)} карточек класса 0 только из оценки.",
+    "Проверка показывает чувствительность к исключению отмеченных карточек из обучения при фиксированной "
+    "модели и одинаковом тесте. Истинное число отзывов для этих карточек неизвестно, поэтому проверка "
+    "не устанавливает, обоснованно ли было заполнять пропуски нулями.",
+]
+display(Markdown("\n\n".join(summary)))
+--- Сохранённые выводы ---
+
+[Вывод 1: stream]
+Поток: stdout
+reports/reviews_sensitivity_missing_summary.csv — 3 строк
+reports/reviews_sensitivity_class_distribution.csv — 16 строк
+reports/reviews_sensitivity_metrics.csv — 3 строк
+reports/reviews_sensitivity_a3_minus_a2.csv — 5 строк
+reports/reviews_sensitivity_per_class.csv — 12 строк
+reports/reviews_sensitivity_confusion.csv — 48 строк
+reports/reviews_sensitivity_predictions.csv — 2250 строк
+reports/reviews_sensitivity_paired_predictions.csv — 746 строк
+reports/reviews_sensitivity_transition_summary.csv — 6 строк
+
+
+[Вывод 2: display_data]
+--- text/plain ---
+<IPython.core.display.Markdown object>
+
+========================================================================
+Таблицы из сохранённых CSV
+
+reports/reviews_sensitivity_missing_summary.csv
+split	n_cards	missing_reviews	flagged_class_0
+train	3537	30	30
+validation	758	8	8
+test	758	12	12
+
+reports/reviews_sensitivity_metrics.csv
+scenario	n_train	n_test	test_f1_macro	test_accuracy	test_precision_macro	test_recall_macro	test_roc_auc_ovr_macro
+A1	4295	758	0.7644146452135029	0.762532981530343	0.7622672627576613	0.7675678093051509	0.9356589737754997
+A2	4295	746	0.7646879915678958	0.7640750670241286	0.7622035891914598	0.7680528425645744	0.9359016606755508
+A3	4257	746	0.7524203052219005	0.7520107238605898	0.7495593504353515	0.7559129618935393	0.932597596211608
+
+reports/reviews_sensitivity_a3_minus_a2.csv
+metric	A3_minus_A2
+test_f1_macro	-0.012267686345995288
+test_accuracy	-0.012064343163538882
+test_precision_macro	-0.012644238756108317
+test_recall_macro	-0.012139880671035108
+test_roc_auc_ovr_macro	-0.003304064463942824
+
+reports/reviews_sensitivity_per_class.csv
+scenario	class	precision	recall	f1	support
+A1	0	0.7305389221556886	0.6931818181818182	0.7113702623906706	176
+A1	1	0.6919191919191919	0.6650485436893204	0.6782178217821783	206
+A1	2	0.8084291187739464	0.83399209486166	0.8210116731517509	253
+A1	3	0.8181818181818182	0.8780487804878049	0.8470588235294118	123
+A2	0	0.7169811320754716	0.6951219512195121	0.7058823529411765	164
+A2	1	0.6989795918367347	0.6650485436893204	0.681592039800995	206
+A2	2	0.8146718146718147	0.83399209486166	0.82421875	253
+A2	3	0.8181818181818182	0.8780487804878049	0.8470588235294118	123
+A3	0	0.69375	0.676829268292683	0.6851851851851852	164
+A3	1	0.6714975845410628	0.6747572815533981	0.6731234866828087	206
+A3	2	0.8299595141700404	0.8102766798418972	0.82	253
+A3	3	0.803030303030303	0.8617886178861789	0.8313725490196079	123
+
+reports/reviews_sensitivity_confusion.csv
+scenario	actual_class	predicted_class	count
+A1	0	0	122
+A1	0	1	39
+A1	0	2	13
+A1	0	3	2
+A1	1	0	30
+A1	1	1	137
+A1	1	2	30
+A1	1	3	9
+A1	2	0	12
+A1	2	1	17
+A1	2	2	211
+A1	2	3	13
+A1	3	0	3
+A1	3	1	5
+A1	3	2	7
+A1	3	3	108
+A2	0	0	114
+A2	0	1	37
+A2	0	2	11
+A2	0	3	2
+A2	1	0	30
+A2	1	1	137
+A2	1	2	30
+A2	1	3	9
+A2	2	0	12
+A2	2	1	17
+A2	2	2	211
+A2	2	3	13
+A2	3	0	3
+A2	3	1	5
+A2	3	2	7
+A2	3	3	108
+A3	0	0	111
+A3	0	1	43
+A3	0	2	8
+A3	0	3	2
+A3	1	0	29
+A3	1	1	139
+A3	1	2	28
+A3	1	3	10
+A3	2	0	16
+A3	2	1	18
+A3	2	2	205
+A3	2	3	14
+A3	3	0	4
+A3	3	1	7
+A3	3	2	6
+A3	3	3	106
+
+reports/reviews_sensitivity_transition_summary.csv
+statistic	count	share_of_paired_test
+correct_to_correct	544	0.7292225201072386
+correct_to_wrong	26	0.03485254691689008
+wrong_to_correct	17	0.022788203753351208
+wrong_to_wrong	159	0.2131367292225201
+changed_predictions	55	0.07372654155495978
+changed_wrong_to_wrong	12	0.0160857908847185

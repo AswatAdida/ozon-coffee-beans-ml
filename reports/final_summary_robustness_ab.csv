@@ -1,0 +1,19 @@
+configuration_id,configuration_name,metric,A,B,delta_B_minus_A,relative_change_pct,source,task
+dummy_median,DummyRegressor · median,test_mape_pct,44.54917113274532,44.98999905325243,0.44082792050711106,0.9895311389600376,reports/robustness_regression_metrics.csv,regression
+dummy_median,DummyRegressor · median,test_mae_rub,787.5817941952506,791.3548812664908,3.773087071240184,0.4790724086119228,reports/robustness_regression_metrics.csv,regression
+dummy_median,DummyRegressor · median,test_rmse_rub,1574.9548969543962,1442.5280080780788,-132.42688887631743,-8.408297223774525,reports/robustness_regression_metrics.csv,regression
+dummy_median,DummyRegressor · median,test_r2,-0.03772183356215497,-0.04614352579844261,-0.008421692236287637,-22.325776456255916,reports/robustness_regression_metrics.csv,regression
+rf_log_tuned,Random Forest · log1p,test_mape_pct,12.879312561656825,13.8739301231467,0.9946175614898749,7.722598211110772,reports/robustness_regression_metrics.csv,regression
+rf_log_tuned,Random Forest · log1p,test_mae_rub,307.8085622897585,332.1110411819843,24.302478892225793,7.8953225704450745,reports/robustness_regression_metrics.csv,regression
+rf_log_tuned,Random Forest · log1p,test_rmse_rub,980.5017732544705,826.7491680438777,-153.75260521059283,-15.681012457556186,reports/robustness_regression_metrics.csv,regression
+rf_log_tuned,Random Forest · log1p,test_r2,0.5978005438895753,0.6563706136904774,0.05857006980090218,9.797593929877914,reports/robustness_regression_metrics.csv,regression
+dummy,DummyClassifier · most_frequent,test_f1_macro,0.1251236399604352,0.1251236399604352,0.0,0.0,reports/robustness_classification_metrics.csv,classification
+dummy,DummyClassifier · most_frequent,test_accuracy,0.3337730870712401,0.3337730870712401,0.0,0.0,reports/robustness_classification_metrics.csv,classification
+dummy,DummyClassifier · most_frequent,test_precision_macro,0.08344327176781002,0.08344327176781002,0.0,0.0,reports/robustness_classification_metrics.csv,classification
+dummy,DummyClassifier · most_frequent,test_recall_macro,0.25,0.25,0.0,0.0,reports/robustness_classification_metrics.csv,classification
+dummy,DummyClassifier · most_frequent,test_roc_auc_ovr_macro,0.5,0.5,0.0,0.0,reports/robustness_classification_metrics.csv,classification
+catboost_tuned,CatBoost · настройка,test_f1_macro,0.7644146452135029,0.7504011167924945,-0.014013528421008337,-1.8332365174785896,reports/robustness_classification_metrics.csv,classification
+catboost_tuned,CatBoost · настройка,test_accuracy,0.762532981530343,0.7453825857519789,-0.01715039577836408,-2.249134948096881,reports/robustness_classification_metrics.csv,classification
+catboost_tuned,CatBoost · настройка,test_precision_macro,0.7622672627576613,0.7473970067287081,-0.0148702560289532,-1.9507929509076563,reports/robustness_classification_metrics.csv,classification
+catboost_tuned,CatBoost · настройка,test_recall_macro,0.7675678093051509,0.7546290213624056,-0.012938787942745278,-1.6856866306650167,reports/robustness_classification_metrics.csv,classification
+catboost_tuned,CatBoost · настройка,test_roc_auc_ovr_macro,0.9356589737754997,0.9190981796079954,-0.016560794167504223,-1.7699604911263096,reports/robustness_classification_metrics.csv,classification

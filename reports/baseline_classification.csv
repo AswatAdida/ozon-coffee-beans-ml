@@ -1,0 +1,2 @@
+strategy,predicted_class,accuracy,precision_macro,recall_macro,f1_macro
+most_frequent,2,0.3337730870712401,0.08344327176781002,0.25,0.1251236399604352

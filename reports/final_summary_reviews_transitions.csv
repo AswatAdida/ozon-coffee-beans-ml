@@ -1,0 +1,7 @@
+statistic,count,share_of_paired_test,source
+correct_to_correct,544,0.7292225201072386,reports/reviews_sensitivity_transition_summary.csv
+correct_to_wrong,26,0.03485254691689008,reports/reviews_sensitivity_transition_summary.csv
+wrong_to_correct,17,0.022788203753351208,reports/reviews_sensitivity_transition_summary.csv
+wrong_to_wrong,159,0.2131367292225201,reports/reviews_sensitivity_transition_summary.csv
+changed_predictions,55,0.07372654155495978,reports/reviews_sensitivity_transition_summary.csv
+changed_wrong_to_wrong,12,0.0160857908847185,reports/reviews_sensitivity_transition_summary.csv

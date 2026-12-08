@@ -1,0 +1,6 @@
+metric,A3_minus_A2,source
+test_f1_macro,-0.012267686345995288,reports/reviews_sensitivity_a3_minus_a2.csv
+test_accuracy,-0.012064343163538882,reports/reviews_sensitivity_a3_minus_a2.csv
+test_precision_macro,-0.012644238756108317,reports/reviews_sensitivity_a3_minus_a2.csv
+test_recall_macro,-0.012139880671035108,reports/reviews_sensitivity_a3_minus_a2.csv
+test_roc_auc_ovr_macro,-0.003304064463942824,reports/reviews_sensitivity_a3_minus_a2.csv

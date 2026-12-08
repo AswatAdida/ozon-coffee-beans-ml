@@ -1,0 +1,418 @@
+Источник: notebooks/03_03_baseline.ipynb
+
+========================================================================
+Ячейка 1
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+# 3.4. Базовые модели
+
+## 1. Назначение baseline
+
+Baseline задаёт ориентир для сравнения с моделями, которые используют признаки карточек. Сравним простые прогнозы цены и популярности в эксперименте A. Константы вычислим по train, качество оценим на validation.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 2
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 2. Загрузка данных и разбиения A
+
+Берём итоговый CSV и сохранённые назначения SKU из `random_split.csv`. Цели — цена упаковки в рублях и класс популярности. Dummy-модели используют только цели train, поэтому предобработка признаков здесь не нужна.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 3
+Тип: code
+Номер выполнения: 1
+--- Полное содержимое ячейки ---
+from pathlib import Path
+import sys
+
+from IPython.display import display
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from sklearn.dummy import DummyClassifier, DummyRegressor
+from sklearn.metrics import (
+    accuracy_score,
+    confusion_matrix,
+    f1_score,
+    mean_absolute_error,
+    mean_absolute_percentage_error,
+    precision_score,
+    r2_score,
+    recall_score,
+    root_mean_squared_error,
+)
+
+root = Path.cwd()
+if root.name == "notebooks":
+    root = root.parent
+assert Path(sys.prefix).resolve() == (root / ".venv").resolve(), "Требуется проектное .venv"
+sys.path.insert(0, str(root))
+
+from src.preprocessing import popularity_features, price_features
+
+sns.set_theme(style="whitegrid")
+
+data = pd.read_csv(root / "data/processed/coffee_beans_eda.csv").set_index("sku")
+assignments = pd.read_csv(root / "data/splits/random_split.csv")
+assignments = assignments.loc[assignments["split"].isin(["train", "validation"])]
+assert assignments["sku"].is_unique
+
+train = data.loc[assignments.loc[assignments["split"].eq("train"), "sku"]]
+validation = data.loc[assignments.loc[assignments["split"].eq("validation"), "sku"]]
+assert (len(train), len(validation)) == (3537, 758)
+assert train.index.is_unique and validation.index.is_unique
+
+X_train_price = train[price_features]
+X_val_price = validation[price_features]
+y_train_price = train["price"]
+y_val_price = validation["price"]
+assert all(np.isfinite(y).all() and y.gt(0).all() for y in (y_train_price, y_val_price))
+
+X_train_popularity = train[popularity_features]
+X_val_popularity = validation[popularity_features]
+y_train_popularity = train["popularity_class"]
+y_val_popularity = validation["popularity_class"]
+classes = [0, 1, 2, 3]
+assert all(y.notna().all() and set(y) == set(classes)
+           for y in (y_train_popularity, y_val_popularity))
+print(f"Train: {len(train)}, validation: {len(validation)}. Python {sys.version.split()[0]}.")
+--- Сохранённые выводы ---
+
+[Вывод 1: stream]
+Поток: stdout
+Train: 3537, validation: 758. Python 3.14.4.
+
+
+========================================================================
+Ячейка 4
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 3. Baseline для регрессии
+
+Если всем карточкам предсказывать одну цену $c$, то сумма квадратов ошибок минимальна при среднем, а сумма абсолютных ошибок — при медиане. Суммы берём по train.
+
+$$
+\underset{c}{\arg\min}\;\sum_i (y_i-c)^2 = \bar y_{\mathrm{train}},
+\qquad
+\operatorname{median}(y_{\mathrm{train}}) \in
+\underset{c}{\arg\min}\;\sum_i |y_i-c|.
+$$
+
+В MAPE абсолютная ошибка каждой карточки делится на её фактическую цену. Это даёт разные веса ошибкам в рублях, поэтому обычная медиана не обязательно минимизирует MAPE.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 5
+Тип: code
+Номер выполнения: 2
+--- Полное содержимое ячейки ---
+regression_predictions = {}
+for strategy in ("mean", "median"):
+    model = DummyRegressor(strategy=strategy)
+    model.fit(X_train_price, y_train_price)
+    regression_predictions[strategy] = model.predict(X_val_price)
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 6
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 4. Метрики и результаты регрессии
+
+Основная метрика — **MAPE**. Она усредняет процентные ошибки отдельных карточек с одинаковым весом. **WAPE** делит общую абсолютную ошибку на сумму фактических цен. Для положительных цен это среднее процентных ошибок с весами, пропорциональными ценам.
+
+$$
+\mathrm{MAPE}=\frac{100}{n}\sum_i\frac{|y_i-\hat y_i|}{|y_i|},
+\qquad
+\mathrm{WAPE}=100\cdot\frac{\sum_i|y_i-\hat y_i|}{\sum_i|y_i|}.
+$$
+
+MAE — средняя абсолютная ошибка в рублях. RMSE — корень из средней квадратичной ошибки, тоже в рублях. Коэффициент детерминации сравнивает сумму квадратов ошибок с разбросом фактических цен вокруг среднего на validation.
+
+$$
+R^2=1-\frac{\sum_i(y_i-\hat y_i)^2}{\sum_i(y_i-\bar y_{\mathrm{validation}})^2}.
+$$
+
+Отрицательное $R^2$ означает, что сумма квадратов ошибок прогноза больше суммы квадратов отклонений от среднего validation. Это среднее служит точкой сравнения в формуле. Константы Dummy по-прежнему оценены только на train.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 7
+Тип: code
+Номер выполнения: 3
+--- Полное содержимое ячейки ---
+regression_rows = []
+for strategy, prediction in regression_predictions.items():
+    regression_rows.append({
+        "strategy": strategy,
+        "prediction_rub": prediction[0],
+        "mape_pct": mean_absolute_percentage_error(y_val_price, prediction) * 100,
+        "mae_rub": mean_absolute_error(y_val_price, prediction),
+        "rmse_rub": root_mean_squared_error(y_val_price, prediction),
+        "r2": r2_score(y_val_price, prediction),
+        "wape_pct": 100 * np.abs(y_val_price - prediction).sum() / np.abs(y_val_price).sum(),
+    })
+
+regression_metrics = pd.DataFrame(regression_rows)
+display(regression_metrics.round(4))
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>strategy</th>
+      <th>prediction_rub</th>
+      <th>mape_pct</th>
+      <th>mae_rub</th>
+      <th>rmse_rub</th>
+      <th>r2</th>
+      <th>wape_pct</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>mean</td>
+      <td>2058.1524</td>
+      <td>55.7885</td>
+      <td>766.1743</td>
+      <td>1072.9851</td>
+      <td>-0.0099</td>
+      <td>39.2511</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>median</td>
+      <td>1729.0000</td>
+      <td>44.0225</td>
+      <td>704.9789</td>
+      <td>1090.7554</td>
+      <td>-0.0436</td>
+      <td>36.1160</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+  strategy  prediction_rub  mape_pct   mae_rub   rmse_rub      r2  wape_pct
+0     mean       2058.1524   55.7885  766.1743  1072.9851 -0.0099   39.2511
+1   median       1729.0000   44.0225  704.9789  1090.7554 -0.0436   36.1160
+
+========================================================================
+Ячейка 8
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 5. Baseline для классификации
+
+`DummyClassifier(strategy="most_frequent")` выбирает самый частый класс в train. В эксперименте A это класс **2**, поэтому модель предсказывает его для каждой карточки.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 9
+Тип: code
+Номер выполнения: 4
+--- Полное содержимое ячейки ---
+classifier = DummyClassifier(strategy="most_frequent")
+classifier.fit(X_train_popularity, y_train_popularity)
+prediction = classifier.predict(X_val_popularity)
+
+display(y_train_popularity.value_counts().sort_index().rename("Карточек в train").to_frame())
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>Карточек в train</th>
+    </tr>
+    <tr>
+      <th>popularity_class</th>
+      <th></th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>820</td>
+    </tr>
+    <tr>
+      <th>1</th>
+      <td>963</td>
+    </tr>
+    <tr>
+      <th>2</th>
+      <td>1179</td>
+    </tr>
+    <tr>
+      <th>3</th>
+      <td>575</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+                  Карточек в train
+popularity_class
+0                              820
+1                              963
+2                             1179
+3                              575
+
+========================================================================
+Ячейка 10
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 6. Метрики и результаты классификации
+
+Accuracy — доля верных ответов. Precision и recall показывают точность и полноту по каждому классу, а F1 — их гармоническое среднее. При macro-усреднении каждый класс получает одинаковый вес. Для классов без предсказаний принимаем precision равной нулю.
+
+Основная метрика — **F1-macro**, поскольку она учитывает качество на всех классах, включая редкие. Матрица ошибок показывает истинные классы по строкам и предсказанные по столбцам.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 11
+Тип: code
+Номер выполнения: 5
+--- Полное содержимое ячейки ---
+classification_metrics = pd.DataFrame([{
+    "strategy": "most_frequent",
+    "predicted_class": int(prediction[0]),
+    "accuracy": accuracy_score(y_val_popularity, prediction),
+    "precision_macro": precision_score(y_val_popularity, prediction, labels=classes,
+                                       average="macro", zero_division=0),
+    "recall_macro": recall_score(y_val_popularity, prediction, labels=classes,
+                                 average="macro", zero_division=0),
+    "f1_macro": f1_score(y_val_popularity, prediction, labels=classes,
+                         average="macro", zero_division=0),
+}])
+display(classification_metrics.round(4))
+
+matrix = confusion_matrix(y_val_popularity, prediction, labels=classes)
+assert matrix.sum() == len(validation)
+fig, ax = plt.subplots(figsize=(6, 4))
+sns.heatmap(matrix, annot=True, fmt="d", cmap="Blues", xticklabels=classes,
+            yticklabels=classes, ax=ax)
+ax.set(title="Матрица ошибок · DummyClassifier",
+       xlabel="Предсказанный класс", ylabel="Истинный класс")
+plt.tight_layout()
+plt.show()
+
+reports = root / "reports"
+regression_metrics.to_csv(reports / "baseline_regression.csv", index=False)
+classification_metrics.to_csv(reports / "baseline_classification.csv", index=False)
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+--- text/html ---
+<div>
+<style scoped>
+    .dataframe tbody tr th:only-of-type {
+        vertical-align: middle;
+    }
+
+    .dataframe tbody tr th {
+        vertical-align: top;
+    }
+
+    .dataframe thead th {
+        text-align: right;
+    }
+</style>
+<table border="1" class="dataframe">
+  <thead>
+    <tr style="text-align: right;">
+      <th></th>
+      <th>strategy</th>
+      <th>predicted_class</th>
+      <th>accuracy</th>
+      <th>precision_macro</th>
+      <th>recall_macro</th>
+      <th>f1_macro</th>
+    </tr>
+  </thead>
+  <tbody>
+    <tr>
+      <th>0</th>
+      <td>most_frequent</td>
+      <td>2</td>
+      <td>0.3338</td>
+      <td>0.0834</td>
+      <td>0.25</td>
+      <td>0.1251</td>
+    </tr>
+  </tbody>
+</table>
+</div>
+--- text/plain ---
+        strategy  predicted_class  ...  recall_macro  f1_macro
+0  most_frequent                2  ...          0.25    0.1251
+
+[1 rows x 6 columns]
+
+[Вывод 2: display_data]
+[Графический вывод присутствует: image/png]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 12
+Тип: markdown
+Номер выполнения: —
+--- Полное содержимое ячейки ---
+## 7. Выводы
+
+По основной метрике MAPE медиана лучше среднего: **44,02%** и **55,79%** соответственно. У медианы также ниже MAE и WAPE. У среднего ниже RMSE. Оба значения R² отрицательны.
+
+Классификатор всегда предсказывает класс 2. Он угадывает **33,38%** карточек, а F1-macro составляет **0,1251**. Матрица ошибок показывает, что три других класса модель ни разу не предсказала.
+--- Сохранённые выводы ---
+(нет)

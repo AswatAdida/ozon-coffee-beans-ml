@@ -1,0 +1,719 @@
+Источник: notebooks/03_08_price_regression_final.ipynb
+
+
+========================================================================
+Ячейка 1
+Тип: markdown
+Номер выполнения: —
+# 3.8.1. Итоговая регрессия цены · эксперимент A
+
+Обучаем 12 заранее заданных конфигураций на объединении train и validation. Основная модель выбрана по CV до оценки на test: RandomForestRegressor с 200 деревьями и целью `log1p(price)`. Все ошибки считаем по цене упаковки в рублях на полном test из 758 карточек.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 2
+Тип: markdown
+Номер выполнения: —
+## 1. Данные и разбиение
+
+Берём 14 признаков из модуля предобработки и готовые назначения SKU. Проверяем цены и сохраняем исходные пропуски в признаках для штатной предобработки.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 3
+Тип: code
+Номер выполнения: 1
+from pathlib import Path
+import ast
+import json
+import sys
+from time import perf_counter
+
+from IPython.display import Image, Markdown, display
+from catboost import CatBoostRegressor
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+from sklearn.dummy import DummyRegressor
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.linear_model import Lasso, LinearRegression, Ridge
+from sklearn.metrics import (
+    mean_absolute_error, mean_absolute_percentage_error, r2_score, root_mean_squared_error,
+)
+from sklearn.pipeline import Pipeline
+from sklearn.tree import DecisionTreeRegressor
+
+root = Path.cwd()
+if root.name == "notebooks":
+    root = root.parent
+assert Path(sys.prefix).resolve() == (root / ".venv").resolve()
+sys.path.insert(0, str(root))
+
+from src.preprocessing import (
+    categorical_features, make_linear_preprocessor, make_tree_preprocessor,
+    prepare_catboost, price_features,
+)
+
+reports = root / "reports"
+data = pd.read_csv(root / "data/processed/coffee_beans_eda.csv").set_index("sku")
+split = pd.read_csv(root / "data/splits/random_split.csv").set_index("sku")
+for index in (data.index, split.index):
+    assert index.notna().all() and index.is_unique
+assert set(data.index) == set(split.index)
+assert split["split"].value_counts().to_dict() == {"train": 3537, "validation": 758, "test": 758}
+assert split["split"].notna().all()
+
+train = data.loc[split.index[split["split"].isin(["train", "validation"])]]
+test = data.loc[split.index[split["split"].eq("test")]]
+assert (len(train), len(test)) == (4295, 758)
+assert train.index.intersection(test.index).empty
+assert len(set(price_features)) == 14 and "price" not in price_features
+X_train, X_test = train[price_features], test[price_features]
+y_train, y_test = train["price"], test["price"]
+for target in (y_train, y_test):
+    assert target.notna().all() and np.isfinite(target).all() and target.gt(0).all()
+
+print(f"Python {sys.version.split()[0]} · {sys.executable}")
+print(f"Train + validation: {len(train)}, test: {len(test)}. SKU уникальны, пересечений нет.")
+print("Цены заполнены, конечны и строго положительны.")
+--- Сохранённые выводы ---
+[Вывод 1: stream]
+Python 3.14.4 · /home/aswatadida/projects/ozon-coffee-beans-ml/.venv/bin/python
+Train + validation: 4295, test: 758. SKU уникальны, пересечений нет.
+Цены заполнены, конечны и строго положительны.
+
+
+========================================================================
+Ячейка 4
+Тип: markdown
+Номер выполнения: —
+## 2. Фиксируем конфигурации и сверяем предыдущие оценки
+
+Dummy использует исходные цены. Классические модели используют прежний Pipeline с новой предобработкой на 4295 карточках. CatBoost получает исходные числовые признаки и строковые категории из `prepare_catboost`. Параметр `learning_rate` исходного CatBoost остаётся автоматическим. Четыре потока CatBoost и один поток лесов из ноутбука подбора задают режим вычислений.
+
+В отчётах MAPE уже выражена в процентах, стандартное отклонение MAPE — в процентных пунктах. У Dummy есть только историческая validation. В отчётах 03.04 все обучаемые модели использовали `log1p(price)`. Исходные леса с raw и log, настроенные леса и настроенный CatBoost сверяем с отчётами 03.06.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 5
+Тип: code
+Номер выполнения: 2
+best = pd.read_csv(reports / "price_regression_tuning_best_params.csv").set_index("variant")
+tuning = pd.read_csv(reports / "price_regression_tuning_validation.csv").set_index(
+    ["variant", "configuration"]
+)
+assert best.index.is_unique and tuning.index.is_unique
+rf_tuned = dict(n_estimators=200, max_depth=None, min_samples_split=2, min_samples_leaf=1)
+cat_tuned = dict(iterations=1000, depth=8, learning_rate=0.1, l2_leaf_reg=5)
+for variant, expected in (("rf_raw", rf_tuned), ("rf_log", rf_tuned), ("catboost", cat_tuned)):
+    grid = pd.read_csv(reports / f"price_regression_tuning_{variant}_cv.csv")
+    winner = grid.loc[grid["rank_cv"].eq(1)].squeeze(axis=0)
+    grid_params = {key.split("__")[-1]: value
+                   for key, value in ast.literal_eval(winner["params"]).items()}
+    assert json.loads(best.loc[variant, "params"]) == grid_params == expected
+    np.testing.assert_allclose(
+        winner[["mean_cv_mape_pct", "std_cv_mape_pct"]].to_numpy(dtype=float),
+        best.loc[variant, ["cv_mape_pct", "cv_std_pp"]].to_numpy(dtype=float),
+    )
+    np.testing.assert_allclose(
+        best.loc[variant, ["cv_mape_pct", "cv_std_pp"]].to_numpy(dtype=float),
+        tuning.loc[(variant, "tuned"), ["cv_mape_pct", "cv_std_pp"]].to_numpy(dtype=float),
+    )
+
+rf_fixed = dict(max_features=1.0, random_state=42, n_jobs=1)
+cat_fixed = dict(random_seed=42, verbose=False, allow_writing_files=False, thread_count=4)
+
+def tree_pipeline(model):
+    return Pipeline([("preprocessing", make_tree_preprocessor("price")), ("model", model)])
+
+def linear_pipeline(model):
+    return Pipeline([("preprocessing", make_linear_preprocessor("price")), ("model", model)])
+
+configs = [
+    ("dummy_mean", "DummyRegressor (mean)", "price", "baseline", DummyRegressor(strategy="mean")),
+    ("dummy_median", "DummyRegressor (median)", "price", "baseline", DummyRegressor(strategy="median")),
+    ("linear_log", "LinearRegression", "log1p(price)", "original", linear_pipeline(LinearRegression())),
+    ("ridge_log", "Ridge", "log1p(price)", "original", linear_pipeline(Ridge(alpha=1.0))),
+    ("lasso_log", "Lasso", "log1p(price)", "original", linear_pipeline(Lasso(alpha=1.0))),
+    ("tree_log", "DecisionTreeRegressor", "log1p(price)", "original",
+     tree_pipeline(DecisionTreeRegressor(random_state=42))),
+    ("rf_raw_original", "RandomForestRegressor", "price", "original",
+     tree_pipeline(RandomForestRegressor(n_estimators=100, **rf_fixed))),
+    ("rf_raw_tuned", "RandomForestRegressor", "price", "tuned",
+     tree_pipeline(RandomForestRegressor(**rf_tuned, **rf_fixed))),
+    ("rf_log_original", "RandomForestRegressor", "log1p(price)", "original",
+     tree_pipeline(RandomForestRegressor(n_estimators=100, **rf_fixed))),
+    ("rf_log_tuned", "RandomForestRegressor", "log1p(price)", "tuned",
+     tree_pipeline(RandomForestRegressor(**rf_tuned, **rf_fixed))),
+    ("catboost_original", "CatBoostRegressor", "log1p(price)", "original",
+     CatBoostRegressor(**cat_fixed)),
+    ("catboost_tuned", "CatBoostRegressor", "log1p(price)", "tuned",
+     CatBoostRegressor(**cat_tuned, **cat_fixed)),
+]
+primary_id = "rf_log_tuned"
+assert len(configs) == len({row[0] for row in configs}) == 12
+assert "learning_rate" not in configs[-2][-1].get_params()
+display(pd.DataFrame([row[:4] for row in configs],
+                     columns=["configuration_id", "model", "target_scale", "configuration"]))
+--- Сохранённые выводы ---
+[Вывод 1: display_data]
+--- text/plain ---
+     configuration_id                    model  target_scale configuration
+0          dummy_mean    DummyRegressor (mean)         price      baseline
+1        dummy_median  DummyRegressor (median)         price      baseline
+2          linear_log         LinearRegression  log1p(price)      original
+3           ridge_log                    Ridge  log1p(price)      original
+4           lasso_log                    Lasso  log1p(price)      original
+5            tree_log    DecisionTreeRegressor  log1p(price)      original
+6     rf_raw_original    RandomForestRegressor         price      original
+7        rf_raw_tuned    RandomForestRegressor         price         tuned
+8     rf_log_original    RandomForestRegressor  log1p(price)      original
+9        rf_log_tuned    RandomForestRegressor  log1p(price)         tuned
+10  catboost_original        CatBoostRegressor  log1p(price)      original
+11     catboost_tuned        CatBoostRegressor  log1p(price)         tuned
+
+========================================================================
+Ячейка 6
+Тип: code
+Номер выполнения: 3
+baseline = pd.read_csv(reports / "baseline_regression.csv").set_index("strategy")
+old_cv = pd.read_csv(reports / "price_regression_cv.csv").set_index("model")
+old_val = pd.read_csv(reports / "price_regression_validation.csv").set_index("model")
+assert all(frame.index.is_unique for frame in (baseline, old_cv, old_val))
+score_columns = ["mape_pct", "mae_rub", "rmse_rub", "r2"]
+previous = {}
+for key, model_name, scale, configuration, _ in configs:
+    if configuration == "baseline":
+        strategy = key.removeprefix("dummy_")
+        row = baseline.loc[strategy]
+        np.testing.assert_allclose(row[score_columns], old_val.loc[model_name, score_columns])
+        previous[key] = (np.nan, np.nan, row["mape_pct"])
+    elif scale == "price" or configuration == "tuned":
+        variant = key.removesuffix(f"_{configuration}")
+        row = tuning.loc[(variant, configuration)]
+        previous[key] = tuple(row[["cv_mape_pct", "cv_std_pp", "mape_pct"]])
+    else:
+        previous[key] = (*old_cv.loc[model_name, ["mape_pct_mean", "mape_pct_std"]],
+                         old_val.loc[model_name, "mape_pct"])
+
+for key, variant in (("rf_log_original", "rf_log"), ("catboost_original", "catboost"),
+                     ("dummy_median", "dummy_median")):
+    kind = "baseline" if key == "dummy_median" else "original"
+    np.testing.assert_allclose(
+        previous[key], tuning.loc[(variant, kind), ["cv_mape_pct", "cv_std_pp", "mape_pct"]]
+    )
+assert min((row[0], key) for key, row in previous.items() if np.isfinite(row[0]))[1] == primary_id
+print("Параметры сверены с победителями CV. Пересекающиеся оценки в отчётах совпадают.")
+--- Сохранённые выводы ---
+[Вывод 1: stream]
+Параметры сверены с победителями CV. Пересекающиеся оценки в отчётах совпадают.
+
+
+========================================================================
+Ячейка 7
+Тип: markdown
+Номер выполнения: —
+## 3. Итоговое обучение и оценка
+
+CV считалась внутри прежнего train, validation оценивалась после обучения на 3537 карточках, test оценивается после обучения на 4295. Различия оценок отражают и состав выборок, и объём обучения. Ранжирование по test MAPE описывает результаты на этом разбиении. Основная модель отмечена символом ★.
+
+Время измеряем отдельно для обучения и прогноза, включая соответствующую предобработку и преобразование цели.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 8
+Тип: code
+Номер выполнения: 4
+metrics_rows, prediction_blocks = [], []
+for key, model_name, scale, configuration, estimator in configs:
+    uses_log = scale == "log1p(price)"
+    is_catboost = isinstance(estimator, CatBoostRegressor)
+    start = perf_counter()
+    target = np.log1p(y_train) if uses_log else y_train
+    if is_catboost:
+        estimator.fit(prepare_catboost(X_train, "price"), target, cat_features=categorical_features)
+    else:
+        estimator.fit(X_train, target)
+    fit_seconds = perf_counter() - start
+
+    start = perf_counter()
+    inputs = prepare_catboost(X_test, "price") if is_catboost else X_test
+    prediction = estimator.predict(inputs)
+    if uses_log:
+        prediction = np.expm1(prediction).clip(min=0)
+    predict_seconds = perf_counter() - start
+    assert prediction.shape == (len(test),)
+    assert np.isfinite(prediction).all() and (prediction >= 0).all()
+
+    scores = {
+        "test_mape_pct": 100 * mean_absolute_percentage_error(y_test, prediction),
+        "test_mae_rub": mean_absolute_error(y_test, prediction),
+        "test_rmse_rub": root_mean_squared_error(y_test, prediction),
+        "test_r2": r2_score(y_test, prediction),
+    }
+    assert np.isfinite(list(scores.values())).all()
+    cv_mean, cv_std, val_mape = previous[key]
+    label = model_name
+    if model_name in {"CatBoostRegressor", "RandomForestRegressor"}:
+        target_label = "log" if uses_log else "raw"
+        label = f"{model_name} · {target_label} · {configuration}"
+    metrics_rows.append({
+        "configuration_id": key, "configuration_name": label, "model": model_name,
+        "target_scale": scale, "configuration": configuration, "is_primary": key == primary_id,
+        "cv_mape_mean_pct": cv_mean, "cv_mape_std_pp": cv_std, "validation_mape_pct": val_mape,
+        **scores, "fit_seconds": fit_seconds, "predict_seconds": predict_seconds,
+    })
+    block = test[["name", "brand", "weight_g_actual"]].copy()
+    block["configuration_id"] = key
+    block["configuration_name"] = label
+    block["actual_price_rub"] = y_test
+    block["predicted_price_rub"] = prediction
+    block["residual_rub"] = block["actual_price_rub"] - block["predicted_price_rub"]
+    block["absolute_error_rub"] = block["residual_rub"].abs()
+    block["absolute_percentage_error_pct"] = 100 * block["absolute_error_rub"] / y_test
+    prediction_blocks.append(block.reset_index())
+    if key == "catboost_original":
+        print(f"Исходный CatBoost · автоматический learning_rate = "
+              f"{estimator.get_all_params()['learning_rate']:.6f}")
+    print(f"{key}: fit {fit_seconds:.3f} с, predict {predict_seconds:.4f} с")
+
+metrics = pd.DataFrame(metrics_rows).sort_values("test_mape_pct", ignore_index=True)
+predictions = pd.concat(prediction_blocks, ignore_index=True)
+assert len(predictions) == 9096
+assert not predictions.duplicated(["configuration_id", "sku"]).any()
+assert set(predictions["configuration_id"]) == {row[0] for row in configs}
+for _, group in predictions.groupby("configuration_id"):
+    assert group["sku"].tolist() == y_test.index.tolist()
+    np.testing.assert_array_equal(group["actual_price_rub"], y_test)
+
+metrics_path = reports / "price_regression_final_metrics.csv"
+predictions_path = reports / "price_regression_final_predictions.csv"
+metrics.to_csv(metrics_path, index=False)
+predictions.to_csv(predictions_path, index=False)
+
+metrics = pd.read_csv(metrics_path)
+predictions = pd.read_csv(predictions_path)
+assert len(predictions) == 9096 and predictions.groupby("sku").size().eq(12).all()
+table = metrics.drop(columns=["configuration_id", "configuration_name"]).copy()
+table["is_primary"] = table["is_primary"].map({True: "★", False: ""})
+display(table.round(4))
+--- Сохранённые выводы ---
+[Вывод 1: stream]
+dummy_mean: fit 0.038 с, predict 0.0003 с
+dummy_median: fit 0.003 с, predict 0.0002 с
+linear_log: fit 0.102 с, predict 0.0141 с
+ridge_log: fit 0.061 с, predict 0.0195 с
+lasso_log: fit 0.067 с, predict 0.0243 с
+tree_log: fit 0.248 с, predict 0.0408 с
+rf_raw_original: fit 12.523 с, predict 0.0458 с
+rf_raw_tuned: fit 25.405 с, predict 0.0848 с
+rf_log_original: fit 11.715 с, predict 0.0396 с
+rf_log_tuned: fit 23.404 с, predict 0.0623 с
+Исходный CatBoost · автоматический learning_rate = 0.051545
+catboost_original: fit 2.692 с, predict 0.0144 с
+catboost_tuned: fit 4.847 с, predict 0.0109 с
+
+[Вывод 2: display_data]
+--- text/plain ---
+                      model  target_scale  ...  fit_seconds  predict_seconds
+0     RandomForestRegressor  log1p(price)  ...      23.4040           0.0623
+1     RandomForestRegressor  log1p(price)  ...      11.7149           0.0396
+2     RandomForestRegressor         price  ...      25.4052           0.0848
+3     RandomForestRegressor         price  ...      12.5233           0.0458
+4         CatBoostRegressor  log1p(price)  ...       4.8466           0.0109
+5     DecisionTreeRegressor  log1p(price)  ...       0.2480           0.0408
+6         CatBoostRegressor  log1p(price)  ...       2.6916           0.0144
+7                     Ridge  log1p(price)  ...       0.0605           0.0195
+8          LinearRegression  log1p(price)  ...       0.1019           0.0141
+9   DummyRegressor (median)         price  ...       0.0025           0.0002
+10                    Lasso  log1p(price)  ...       0.0667           0.0243
+11    DummyRegressor (mean)         price  ...       0.0376           0.0003
+
+[12 rows x 13 columns]
+
+========================================================================
+Ячейка 9
+Тип: markdown
+Номер выполнения: —
+## 4. Сравнение с baseline, шкал цели и параметров
+
+Разности считаем как результат второй модели или оценки минус результат первой. Меньшие MAPE, MAE и RMSE и больший R² соответствуют лучшему результату.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 10
+Тип: code
+Номер выполнения: 5
+indexed = metrics.set_index("configuration_id")
+primary = indexed.loc[primary_id]
+median_baseline = indexed.loc["dummy_median"]
+test_columns = [f"test_{col}" for col in score_columns]
+mape_gain = median_baseline.test_mape_pct - primary.test_mape_pct
+relative_gain = 100 * mape_gain / median_baseline.test_mape_pct
+print(f"Снижение MAPE к медианному baseline: {mape_gain:.2f} п.п. ({relative_gain:.2f}%).")
+print(f"Δ MAE: {primary.test_mae_rub - median_baseline.test_mae_rub:+.2f} ₽; "
+      f"Δ RMSE: {primary.test_rmse_rub - median_baseline.test_rmse_rub:+.2f} ₽.")
+for before, after in (("cv_mape_mean_pct", "validation_mape_pct"),
+                      ("cv_mape_mean_pct", "test_mape_pct"),
+                      ("validation_mape_pct", "test_mape_pct")):
+    print(f"{after} − {before}: {primary[after] - primary[before]:+.2f} п.п.")
+
+pairs = [
+    ("rf_raw_tuned", primary_id),
+    ("rf_log_original", primary_id),
+    ("rf_raw_original", "rf_raw_tuned"),
+    ("catboost_original", "catboost_tuned"),
+]
+for before, after in pairs:
+    pair = indexed.loc[[before, after], test_columns].copy()
+    pair.loc["Δ"] = pair.loc[after] - pair.loc[before]
+    display(pair.round(4))
+--- Сохранённые выводы ---
+[Вывод 1: stream]
+Снижение MAPE к медианному baseline: 31.67 п.п. (71.09%).
+Δ MAE: -479.77 ₽; Δ RMSE: -594.45 ₽.
+validation_mape_pct − cv_mape_mean_pct: -1.37 п.п.
+test_mape_pct − cv_mape_mean_pct: -1.64 п.п.
+test_mape_pct − validation_mape_pct: -0.27 п.п.
+
+[Вывод 2: display_data]
+--- text/plain ---
+                  test_mape_pct  test_mae_rub  test_rmse_rub  test_r2
+configuration_id
+rf_raw_tuned            13.3858      305.6852       955.1879   0.6183
+rf_log_tuned            12.8793      307.8086       980.5018   0.5978
+Δ                       -0.5065        2.1233        25.3139  -0.0205
+[Вывод 3: display_data]
+--- text/plain ---
+                  test_mape_pct  test_mae_rub  test_rmse_rub  test_r2
+configuration_id
+rf_log_original         12.9064      308.8456       981.1747   0.5972
+rf_log_tuned            12.8793      307.8086       980.5018   0.5978
+Δ                       -0.0271       -1.0371        -0.6730   0.0006
+[Вывод 4: display_data]
+--- text/plain ---
+                  test_mape_pct  test_mae_rub  test_rmse_rub  test_r2
+configuration_id
+rf_raw_original         13.4097      306.1558       953.2243   0.6199
+rf_raw_tuned            13.3858      305.6852       955.1879   0.6183
+Δ                       -0.0238       -0.4706         1.9636  -0.0016
+[Вывод 5: display_data]
+--- text/plain ---
+                   test_mape_pct  test_mae_rub  test_rmse_rub  test_r2
+configuration_id
+catboost_original        15.5115      347.9608       979.0296   0.5990
+catboost_tuned           14.8642      338.7032       976.7066   0.6009
+Δ                        -0.6473       -9.2576        -2.3231   0.0019
+
+========================================================================
+Ячейка 11
+Тип: markdown
+Номер выполнения: —
+## 5. Предварительный анализ ошибок
+
+Читаем сохранённые прогнозы основной модели. Остаток равен фактической цене минус прогноз. Положительный остаток означает занижение. Для долей считаем карточки с ошибкой на пороге включительно. Один SKU может войти в обе десятки.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 12
+Тип: code
+Номер выполнения: 6
+errors = predictions.loc[predictions["configuration_id"].eq(primary_id)].drop(
+    columns=["configuration_id", "configuration_name"]
+).copy()
+assert len(errors) == len(test)
+residual = errors["residual_rub"]
+ape = errors["absolute_percentage_error_pct"]
+stats = {
+    "mean_residual_rub": residual.mean(),
+    "median_residual_rub": residual.median(),
+    "median_absolute_error_rub": errors["absolute_error_rub"].median(),
+    "median_absolute_percentage_error_pct": ape.median(),
+    "p90_absolute_percentage_error_pct": ape.quantile(0.90),
+    "p95_absolute_percentage_error_pct": ape.quantile(0.95),
+    **{f"share_ape_le_{limit}_pct": 100 * ape.le(limit).mean() for limit in (10, 20, 30)},
+}
+error_summary = pd.Series(stats, name="value").rename_axis("statistic").reset_index()
+error_summary.to_csv(reports / "price_regression_final_error_summary.csv", index=False)
+display(error_summary.round(4))
+
+largest = []
+for ranking, column in (("absolute", "absolute_error_rub"),
+                        ("relative", "absolute_percentage_error_pct")):
+    top = errors.sort_values([column, "sku"], ascending=[False, True]).head(10).copy()
+    top.insert(0, "rank", range(1, 11))
+    top.insert(0, "ranking", ranking)
+    largest.append(top)
+    display(top.round(2))
+pd.concat(largest, ignore_index=True).to_csv(
+    reports / "price_regression_final_largest_errors.csv", index=False
+)
+--- Сохранённые выводы ---
+[Вывод 1: display_data]
+--- text/plain ---
+                              statistic     value
+0                     mean_residual_rub  113.1715
+1                   median_residual_rub    1.5378
+2             median_absolute_error_rub  137.7979
+3  median_absolute_percentage_error_pct    8.8236
+4     p90_absolute_percentage_error_pct   30.2380
+5     p95_absolute_percentage_error_pct   40.6924
+6                   share_ape_le_10_pct   55.0132
+7                   share_ape_le_20_pct   79.2876
+8                   share_ape_le_30_pct   89.8417
+[Вывод 2: display_data]
+--- text/plain ---
+       ranking  rank  ...  absolute_error_rub  absolute_percentage_error_pct
+6892  absolute     1  ...            20725.08                          87.28
+7279  absolute     2  ...            10454.09                          93.04
+6923  absolute     3  ...             5797.02                          74.50
+7578  absolute     4  ...             3512.91                         170.45
+6924  absolute     5  ...             2567.50                          50.34
+7137  absolute     6  ...             2485.11                          39.32
+6881  absolute     7  ...             2314.01                          53.52
+6836  absolute     8  ...             2294.43                          46.20
+7051  absolute     9  ...             2275.56                          46.14
+6970  absolute    10  ...             2222.92                          49.60
+
+[10 rows x 11 columns]
+[Вывод 3: display_data]
+--- text/plain ---
+       ranking  rank  ...  absolute_error_rub  absolute_percentage_error_pct
+7578  relative     1  ...             3512.91                         170.45
+7279  relative     2  ...            10454.09                          93.04
+6892  relative     3  ...            20725.08                          87.28
+7160  relative     4  ...             1079.25                          78.49
+6923  relative     5  ...             5797.02                          74.50
+7317  relative     6  ...             1050.58                          71.52
+7259  relative     7  ...              822.13                          64.48
+7001  relative     8  ...              584.59                          61.34
+7019  relative     9  ...             1143.12                          60.51
+7331  relative    10  ...              437.23                          56.78
+
+[10 rows x 11 columns]
+
+========================================================================
+Ячейка 13
+Тип: markdown
+Номер выполнения: —
+## 6. Графики на test
+
+Графики ошибок используют сохранённые рублёвые прогнозы. Ограничения осей меняют только отображение. Все 758 карточек входят в метрики.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 14
+Тип: code
+Номер выполнения: 7
+figures = reports / "figures" / "regression_final"
+figures.mkdir(parents=True, exist_ok=True)
+plt.style.use("seaborn-v0_8-whitegrid")
+plt.rcParams["font.family"] = "DejaVu Sans"
+blue, orange = "#356e9b", "#bb501c"
+
+def save_figure(fig, filename):
+    path = figures / f"{filename}.png"
+    fig.tight_layout()
+    fig.savefig(path, dpi=200)
+    plt.close(fig)
+    display(Image(filename=str(path), width=850))
+
+short_names = {
+    "dummy_mean": "Dummy mean", "dummy_median": "Dummy median",
+    "linear_log": "LinearRegression", "ridge_log": "Ridge", "lasso_log": "Lasso",
+    "tree_log": "DecisionTree", "rf_raw_original": "RF raw · 100",
+    "rf_raw_tuned": "RF raw · 200", "rf_log_original": "RF log · 100",
+    "rf_log_tuned": "RF log · 200 ★", "catboost_original": "CatBoost · исходный",
+    "catboost_tuned": "CatBoost · настроенный",
+}
+labels = metrics["configuration_id"].map(short_names)
+fig, ax = plt.subplots(figsize=(8, 5.5))
+bars = ax.barh(labels, metrics["test_mape_pct"], color=np.where(metrics["is_primary"], orange, blue))
+ax.bar_label(bars, fmt="%.2f", padding=4)
+ax.invert_yaxis()
+ax.set(xlabel="MAPE, %", title="MAPE на test · эксперимент A",
+       xlim=(0, 1.15 * metrics["test_mape_pct"].max()))
+save_figure(fig, "01_test_mape")
+
+stages = {"cv_mape_mean_pct": "CV", "validation_mape_pct": "Validation", "test_mape_pct": "Test"}
+complete = metrics.dropna(subset=list(stages)).set_index("configuration_id")
+fig, ax = plt.subplots(figsize=(10, 6))
+complete.rename(index=short_names)[list(stages)].rename(columns=stages).plot.barh(ax=ax)
+ax.invert_yaxis()
+ax.set(xlabel="MAPE, %", ylabel="", title="MAPE на CV, validation и test")
+save_figure(fig, "02_cv_validation_test_mape")
+
+fig, axes = plt.subplots(2, 2, figsize=(7, 6))
+for ax, column, label in zip(axes.flat, test_columns, ("MAPE, %", "MAE, ₽", "RMSE, ₽", "R²")):
+    bars = ax.bar(["raw", "log"], indexed.loc[["rf_raw_tuned", primary_id], column],
+                  color=[blue, orange])
+    ax.bar_label(bars, fmt="%.3g", padding=4)
+    ax.margins(y=0.25)
+    ax.set_title(label)
+fig.suptitle("Настроенные Random Forest на test")
+save_figure(fig, "03_tuned_rf_raw_log")
+--- Сохранённые выводы ---
+[Вывод 1: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<IPython.core.display.Image object>
+[Вывод 2: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<IPython.core.display.Image object>
+[Вывод 3: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 15
+Тип: code
+Номер выполнения: 8
+actual = errors["actual_price_rub"]
+predicted = errors["predicted_price_rub"]
+positive = actual.gt(0) & predicted.gt(0)
+price_inset = actual.between(0, 6000) & predicted.between(0, 6000)
+residual_inset = predicted.between(0, 6000) & residual.between(-2000, 2000)
+price_max = max(actual.max(), predicted.max()) * 1.02
+positive_min = min(actual[positive].min(), predicted[positive].min()) * 0.95
+
+def plot_prices(filename, title, mask, limits, scale="linear"):
+    fig, ax = plt.subplots(figsize=(6, 6))
+    ax.scatter(actual[mask], predicted[mask], s=15, alpha=0.5, color=blue)
+    ax.plot(limits, limits, color=orange, linestyle="--")
+    ax.set(xscale=scale, yscale=scale, xlim=limits, ylim=limits,
+           xlabel="Фактическая цена, ₽", ylabel="Прогноз, ₽", title=title, aspect="equal")
+    save_figure(fig, filename)
+
+plot_prices("04_actual_predicted_full", "Фактическая и предсказанная цена",
+            actual.notna(), (0, price_max))
+plot_prices("05_actual_predicted_zoom", f"Цена 0–6000 ₽ · вне области {sum(~price_inset)}",
+            price_inset, (0, 6000))
+plot_prices("06_actual_predicted_log",
+            f"Цена · логарифмические оси · исключено {sum(~positive)}",
+            positive, (positive_min, price_max), scale="log")
+
+def plot_residuals(filename, title, mask, xlim=None, ylim=None):
+    fig, ax = plt.subplots(figsize=(8, 5))
+    ax.scatter(predicted[mask], residual[mask], s=15, alpha=0.5, color=blue)
+    ax.axhline(0, color=orange, linestyle="--")
+    ax.set(xlabel="Прогноз, ₽", ylabel="Остаток, ₽", title=title, xlim=xlim, ylim=ylim)
+    save_figure(fig, filename)
+
+plot_residuals("07_residuals_full", "Остатки относительно прогноза", residual.notna())
+plot_residuals("08_residuals_zoom", f"Остатки · вне области {sum(~residual_inset)}",
+               residual_inset, xlim=(0, 6000), ylim=(-2000, 2000))
+
+fig, ax = plt.subplots(figsize=(8, 4))
+ax.hist(residual, bins=40, color=blue)
+ax.axvline(0, color=orange, linestyle="--")
+ax.set(xlabel="Остаток, ₽", ylabel="Карточек", title="Распределение остатков")
+save_figure(fig, "09_residual_histogram")
+
+fig, ax = plt.subplots(figsize=(8, 4))
+ax.hist(ape, bins=40, color=blue)
+for value, label, style in ((ape.median(), "Медиана", "-"), (ape.quantile(.90), "P90", "--")):
+    ax.axvline(value, label=f"{label} · {value:.2f}%", linestyle=style, color=orange)
+ax.legend()
+ax.set(xlabel="Абсолютная процентная ошибка, %", ylabel="Карточек",
+       title="Распределение абсолютной процентной ошибки")
+save_figure(fig, "10_absolute_percentage_error")
+--- Сохранённые выводы ---
+[Вывод 1: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<IPython.core.display.Image object>
+[Вывод 2: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<IPython.core.display.Image object>
+[Вывод 3: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<IPython.core.display.Image object>
+[Вывод 4: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<IPython.core.display.Image object>
+[Вывод 5: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<IPython.core.display.Image object>
+[Вывод 6: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<IPython.core.display.Image object>
+[Вывод 7: display_data]
+[Сохранено изображение: image/png]
+--- text/plain ---
+<IPython.core.display.Image object>
+
+========================================================================
+Ячейка 16
+Тип: markdown
+Номер выполнения: —
+## 7. Выводы
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 17
+Тип: code
+Номер выполнения: 9
+leader = metrics.iloc[0]
+raw = indexed.loc["rf_raw_tuned"]
+original_log = indexed.loc["rf_log_original"]
+non_rf = metrics.loc[metrics["model"].ne("RandomForestRegressor")].iloc[0]
+display(Markdown(
+    f"- **Основная модель.** На test MAPE {primary.test_mape_pct:.2f}%, "
+    f"MAE {primary.test_mae_rub:.2f} ₽, RMSE {primary.test_rmse_rub:.2f} ₽, "
+    f"R² {primary.test_r2:.3f}. Относительно медианного baseline MAPE ниже на "
+    f"{mape_gain:.2f} п.п. ({relative_gain:.2f}%).\n"
+    f"- **Оценки по этапам.** CV {primary.cv_mape_mean_pct:.2f}% "
+    f"(std {primary.cv_mape_std_pp:.2f} п.п.), validation {primary.validation_mape_pct:.2f}%, "
+    f"test {primary.test_mape_pct:.2f}%. Разница test − validation "
+    f"{primary.test_mape_pct - primary.validation_mape_pct:+.2f} п.п.\n"
+    f"- **Рейтинг.** Минимальная test MAPE у {leader.configuration_name} "
+    f"({leader.test_mape_pct:.2f}%). Лучшая конфигурация среди остальных алгоритмов — "
+    f"{non_rf.configuration_name} ({non_rf.test_mape_pct:.2f}%). Основной остаётся "
+    "заранее выбранный RF log с 200 деревьями.\n"
+    f"- **Шкала цели.** Для настроенного леса разности log − raw на test составили "
+    f"{primary.test_mape_pct - raw.test_mape_pct:+.2f} п.п. по MAPE, "
+    f"{primary.test_mae_rub - raw.test_mae_rub:+.2f} ₽ по MAE, "
+    f"{primary.test_rmse_rub - raw.test_rmse_rub:+.2f} ₽ по RMSE и "
+    f"{primary.test_r2 - raw.test_r2:+.3f} по R². "
+    "На validation у RF log также была ниже MAPE и выше ошибки в рублях.\n"
+    f"- **Подбор.** Для RF log разность настроенный − исходный составляет "
+    f"{primary.test_mape_pct - original_log.test_mape_pct:+.3f} п.п. по test MAPE, "
+    f"{primary.test_mae_rub - original_log.test_mae_rub:+.2f} ₽ по MAE и "
+    f"{primary.test_rmse_rub - original_log.test_rmse_rub:+.2f} ₽ по RMSE. "
+    "CV MAPE также снизилась, а validation MAPE немного выросла. Настроенный RF raw снизил MAPE и MAE, но увеличил RMSE на test. Настроенный CatBoost улучшил все четыре тестовые метрики.\n"
+    f"- **Ошибки.** Медианная абсолютная ошибка {stats['median_absolute_error_rub']:.2f} ₽, "
+    f"медианная APE {ape.median():.2f}%, P95 {ape.quantile(.95):.2f}%. "
+    f"Максимальная абсолютная ошибка {errors['absolute_error_rub'].max():.2f} ₽, "
+    f"максимальная APE {ape.max():.2f}%.\n"
+    "- **Ограничения.** Оценка относится к одному случайному разбиению каталога Ozon. "
+    "Разные SKU могут относиться к похожим товарам. Переносимость на новые товары и другой "
+    "период требует отдельной проверки. Сравнения описательные. Подробный анализ причин "
+    "крупных ошибок относится к следующему шагу."
+))
+--- Сохранённые выводы ---
+[Вывод 1: display_data]
+--- text/markdown ---
+- **Основная модель.** На test MAPE 12.88%, MAE 307.81 ₽, RMSE 980.50 ₽, R² 0.598. Относительно медианного baseline MAPE ниже на 31.67 п.п. (71.09%).
+- **Оценки по этапам.** CV 14.52% (std 0.43 п.п.), validation 13.15%, test 12.88%. Разница test − validation -0.27 п.п.
+- **Рейтинг.** Минимальная test MAPE у RandomForestRegressor · log · tuned (12.88%). Лучшая конфигурация среди остальных алгоритмов — CatBoostRegressor · log · tuned (14.86%). Основной остаётся заранее выбранный RF log с 200 деревьями.
+- **Шкала цели.** Для настроенного леса разности log − raw на test составили -0.51 п.п. по MAPE, +2.12 ₽ по MAE, +25.31 ₽ по RMSE и -0.020 по R². На validation у RF log также была ниже MAPE и выше ошибки в рублях.
+- **Подбор.** Для RF log разность настроенный − исходный составляет -0.027 п.п. по test MAPE, -1.04 ₽ по MAE и -0.67 ₽ по RMSE. CV MAPE также снизилась, а validation MAPE немного выросла. Настроенный RF raw снизил MAPE и MAE, но увеличил RMSE на test. Настроенный CatBoost улучшил все четыре тестовые метрики.
+- **Ошибки.** Медианная абсолютная ошибка 137.80 ₽, медианная APE 8.82%, P95 40.69%. Максимальная абсолютная ошибка 20725.08 ₽, максимальная APE 170.45%.
+- **Ограничения.** Оценка относится к одному случайному разбиению каталога Ozon. Разные SKU могут относиться к похожим товарам. Переносимость на новые товары и другой период требует отдельной проверки. Сравнения описательные. Подробный анализ причин крупных ошибок относится к следующему шагу.
+--- text/plain ---
+<IPython.core.display.Markdown object>

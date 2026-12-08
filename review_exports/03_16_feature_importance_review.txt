@@ -1,0 +1,1595 @@
+Источник: notebooks/03_16_feature_importance.ipynb
+
+========================================================================
+Ячейка 1
+Тип: markdown
+Номер выполнения: —
+# 3.16. Важность признаков финальных моделей
+
+Сравниваем встроенную важность и permutation importance для настроенного Random Forest
+с log1p цены и финального CatBoost для классификации. Обе копии обучаем на train разбиения A.
+Permutation importance измеряем на validation, перемешивая исходный столбец целиком до
+предобработки. Шкалы встроенных методов различаются, поэтому ранги сравниваем внутри задачи.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 2
+Тип: markdown
+Номер выполнения: —
+## 1. Данные и фиксированные модели
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 3
+Тип: code
+Номер выполнения: 1
+import json
+from pathlib import Path
+import sys
+from time import perf_counter
+
+root = Path.cwd()
+if root.name == "notebooks":
+    root = root.parent
+assert Path(sys.prefix).resolve() == (root / ".venv").resolve(), "Выберите ядро проекта из .venv"
+sys.path.insert(0, str(root))
+
+from IPython.display import Markdown, display
+from catboost import CatBoostClassifier
+from joblib import cpu_count
+import matplotlib.pyplot as plt
+import numpy as np
+import pandas as pd
+import seaborn as sns
+from sklearn.ensemble import RandomForestRegressor
+from sklearn.inspection import permutation_importance
+from sklearn.metrics import f1_score, mean_absolute_percentage_error
+from sklearn.pipeline import Pipeline
+from src.preprocessing import categorical_features, make_tree_preprocessor, popularity_features, prepare_catboost, price_features
+
+sns.set_theme(style="whitegrid")
+reports = root / "reports"
+classes = [0, 1, 2, 3]
+target = "popularity_class"
+assert len(set(price_features)) == 14 and len(set(popularity_features)) == 15
+assert popularity_features == [*price_features, "price"]
+assert set(popularity_features).isdisjoint({target, "popularity_level", "reviews_count", "reviews_was_missing"})
+
+assignment = pd.read_csv(root / "data/splits/random_split.csv", dtype={"sku": "string"})
+assignment = assignment.loc[assignment["split"].isin(["train", "validation"])]
+assert assignment["sku"].is_unique and assignment["sku"].notna().all()
+chunks = pd.read_csv(root / "data/processed/coffee_beans_eda.csv",
+                     usecols=["sku", *popularity_features, target], dtype={"sku": "string"}, chunksize=1000)
+data = pd.concat([chunk.loc[chunk["sku"].isin(assignment["sku"])] for chunk in chunks]).set_index("sku")
+assert data.index.is_unique and set(data.index) == set(assignment["sku"])
+train, validation = (data.loc[assignment.loc[assignment["split"].eq(part), "sku"]]
+                     for part in ("train", "validation"))
+assert (len(train), len(validation)) == (3537, 758)
+assert train.index.intersection(validation.index).empty
+for frame in (train, validation):
+    assert np.isfinite(frame["price"]).all() and frame["price"].gt(0).all()
+    assert frame[target].notna().all() and sorted(frame[target].unique()) == classes
+
+rf_params = dict(n_estimators=200, max_depth=None, min_samples_split=2, min_samples_leaf=1)
+rf_fixed = dict(max_features=1.0, random_state=42, n_jobs=1)
+saved_reg = pd.read_csv(reports / "price_regression_tuning_best_params.csv").set_index("variant")
+assert rf_params == json.loads(saved_reg.loc["rf_log", "params"])
+forest = Pipeline([
+    ("preprocessing", make_tree_preprocessor("price")),
+    ("model", RandomForestRegressor(**rf_params, **rf_fixed)),
+])
+
+cat_params = dict(depth=4, iterations=1000, learning_rate=0.1, l2_leaf_reg=3, random_seed=42,
+                  verbose=False, allow_writing_files=False)
+saved_cls = pd.read_csv(reports / "classification_model_comparison.csv").set_index("algorithm")
+assert saved_cls.loc["CatBoost", "rank"] == 1
+assert json.loads(saved_cls.loc["CatBoost", "hyperparameters"]) == {
+    **cat_params, "thread_count": "min(4, joblib.cpu_count())",
+}
+catboost = CatBoostClassifier(**cat_params, thread_count=min(4, cpu_count()))
+
+forest.fit(train[price_features], np.log1p(train["price"]))
+catboost.fit(prepare_catboost(train[popularity_features], "popularity"),
+             train[target].astype(int), cat_features=categorical_features)
+np.testing.assert_array_equal(catboost.classes_, classes)
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 4
+Тип: markdown
+Номер выполнения: —
+## 2. Встроенная важность
+
+Для Random Forest суммируем уменьшение неоднородности по всем столбцам, которые
+произошли из одного признака. Соответствие строим по структуре обученных преобразователей:
+числовые выходы, индикаторы исходных столбцов с пропусками, блоки категорий OHE.
+Для CatBoost берём PredictionValuesChange, усреднённое изменение предсказаний в деревьях,
+связанное с разбиениями по признаку.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 5
+Тип: code
+Номер выполнения: 2
+preprocessor = forest.named_steps["preprocessing"]
+output_names = preprocessor.get_feature_names_out()
+encoded = pd.DataFrame({"transformed_feature": output_names,
+                        "importance": forest.named_steps["model"].feature_importances_})
+input_by_transformer = {name: list(columns) for name, _, columns in preprocessor.transformers_
+                        if name in {"numeric", "categorical"}}
+imputer = preprocessor.named_transformers_["numeric"].named_steps["impute"]
+numeric_input = input_by_transformer["numeric"]
+kept_numeric = [name for name, statistic in zip(numeric_input, imputer.statistics_) if not pd.isna(statistic)]
+indicator_input = [numeric_input[index] for index in imputer.indicator_.features_]
+numeric_map = [*kept_numeric, *indicator_input]
+numeric_slice = preprocessor.output_indices_["numeric"]
+np.testing.assert_array_equal(
+    output_names[numeric_slice],
+    ["numeric__" + name for name in imputer.get_feature_names_out(numeric_input)],
+)
+assert len(numeric_map) == numeric_slice.stop - numeric_slice.start
+
+encoder = preprocessor.named_transformers_["categorical"].named_steps["encode"]
+categorical_input = input_by_transformer["categorical"]
+assert encoder.drop is None and encoder.min_frequency is None and encoder.max_categories is None
+categorical_map = np.repeat(categorical_input, [len(levels) for levels in encoder.categories_])
+categorical_slice = preprocessor.output_indices_["categorical"]
+np.testing.assert_array_equal(
+    output_names[categorical_slice],
+    ["categorical__" + name for name in encoder.get_feature_names_out(categorical_input)],
+)
+assert len(categorical_map) == categorical_slice.stop - categorical_slice.start
+
+original = np.empty(len(encoded), dtype=object)
+original[:] = None
+original[numeric_slice] = numeric_map
+original[categorical_slice] = categorical_map
+assert set(original) == set(price_features)
+encoded["feature"] = original
+encoded["column_type"] = ["numeric"] * len(encoded)
+encoded.loc[encoded.index[categorical_slice], "column_type"] = "one_hot"
+indicator_start = numeric_slice.start + len(kept_numeric)
+encoded.loc[encoded.index[indicator_start:numeric_slice.stop], "column_type"] = "missing_indicator"
+
+rf_importance = encoded.groupby("feature")["importance"].sum().reindex(price_features)
+np.testing.assert_allclose(rf_importance.sum(), encoded["importance"].sum(), atol=1e-12, rtol=0)
+np.testing.assert_allclose(rf_importance.sum(), 1.0, atol=1e-12, rtol=0)
+assert catboost.feature_names_ == popularity_features
+cat_importance = pd.Series(catboost.get_feature_importance(type="PredictionValuesChange"),
+                           index=catboost.feature_names_)
+assert np.isfinite(cat_importance).all()
+np.testing.assert_allclose(cat_importance.sum(), 100, atol=1e-9, rtol=0)
+builtin = {"regression": rf_importance, "classification": cat_importance}
+print(f"Random Forest: {len(encoded)} выходов → {len(rf_importance)} признаков, "
+      f"сумма до и после {encoded['importance'].sum():.12f} и {rf_importance.sum():.12f}.")
+print(f"CatBoost: {len(cat_importance)} признаков, сумма {cat_importance.sum():.12f}.")
+--- Сохранённые выводы ---
+
+[Вывод 1: stream]
+Random Forest: 476 выходов → 14 признаков, сумма до и после 1.000000000000 и 1.000000000000.
+CatBoost: 15 признаков, сумма 100.000000000000.
+
+
+========================================================================
+Ячейка 6
+Тип: markdown
+Номер выполнения: —
+## 3. Permutation importance на validation
+
+Используем 20 перестановок каждого исходного столбца с random_state=42. В sklearn
+scorer для регрессии возвращает отрицательный MAPE × 100 после expm1 и отсечения снизу
+нулём. Поэтому разница «исходный scorer − scorer после перемешивания» равна росту MAPE
+в процентных пунктах. Для классификации эта разница равна падению F1-macro.
+SD — стандартное отклонение 20 перестановок. Отрицательные значения сохраняются.
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 7
+Тип: code
+Номер выполнения: 3
+def negative_mape(estimator, X, y):
+    price_prediction = np.expm1(estimator.predict(X)).clip(min=0)
+    return -100 * mean_absolute_percentage_error(y, price_prediction)
+
+def macro_f1(estimator, X, y):
+    predicted = estimator.predict(prepare_catboost(X, "popularity")).ravel().astype(int)
+    return f1_score(y, predicted, labels=classes, average="macro", zero_division=0)
+
+experiments = {
+    "regression": (forest, validation[price_features], validation["price"], negative_mape),
+    "classification": (catboost, validation[popularity_features], validation[target], macro_f1),
+}
+builtin_names = {"regression": "MDI", "classification": "PredictionValuesChange"}
+units = {"regression": "Увеличение MAPE, п.п.", "classification": "Снижение F1-macro"}
+repeat_rows, comparison_blocks, baseline_rows = [], [], []
+for task, (estimator, X, y, scoring) in experiments.items():
+    started = perf_counter()
+    baseline_score = scoring(estimator, X, y)
+    result = permutation_importance(estimator, X, y, scoring=scoring,
+                                    n_repeats=20, random_state=42, n_jobs=1)
+    elapsed = perf_counter() - started
+    assert result.importances.shape == (X.shape[1], 20)
+    assert np.isfinite(result.importances).all()
+    assert builtin[task].index.tolist() == X.columns.tolist()
+    frame = pd.DataFrame({
+        "task": task, "feature": X.columns,
+        "builtin_method": builtin_names[task], "builtin_importance": builtin[task].to_numpy(),
+        "permutation_mean": result.importances_mean, "permutation_sd": result.importances_std,
+    })
+    for name in ("builtin", "permutation"):
+        field = "builtin_importance" if name == "builtin" else "permutation_mean"
+        frame[f"{name}_rank"] = frame[field].rank(method="min", ascending=False).astype(int)
+    frame["permutation_minus_builtin_rank"] = frame["permutation_rank"] - frame["builtin_rank"]
+    comparison_blocks.append(frame.sort_values(["permutation_rank", "feature"]))
+    repeat_rows.extend({"task": task, "feature": feature, "repeat": repeat, "importance": value}
+                       for feature, values in zip(X.columns, result.importances)
+                       for repeat, value in enumerate(values, 1))
+    baseline_rows.append({
+        "task": task, "metric": "MAPE, %" if task == "regression" else "F1-macro",
+        "validation_score": -baseline_score if task == "regression" else baseline_score,
+        "n_train": len(train), "n_validation": len(validation), "n_repeats": 20,
+        "random_state": 42, "elapsed_seconds": elapsed,
+    })
+    print(f"{task}: {elapsed:.1f} с.")
+
+comparison = pd.concat(comparison_blocks, ignore_index=True)
+repeats = pd.DataFrame(repeat_rows)
+baselines = pd.DataFrame(baseline_rows)
+assert len(comparison) == 29 and len(repeats) == 580
+display(baselines.round(6), comparison.round(6))
+--- Сохранённые выводы ---
+
+[Вывод 1: stream]
+regression: 18.7 с.
+classification: 5.5 с.
+
+
+[Вывод 2: display_data]
+             task    metric  ...  random_state  elapsed_seconds
+0      regression   MAPE, %  ...            42        18.653325
+1  classification  F1-macro  ...            42         5.491973
+
+[2 rows x 8 columns]
+
+[Вывод 3: display_data]
+              task  ...  permutation_minus_builtin_rank
+0       regression  ...                               0
+1       regression  ...                               0
+2       regression  ...                               0
+3       regression  ...                              -2
+4       regression  ...                               1
+5       regression  ...                               1
+6       regression  ...                              -2
+7       regression  ...                               0
+8       regression  ...                               2
+9       regression  ...                               0
+10      regression  ...                              -1
+11      regression  ...                               1
+12      regression  ...                               0
+13      regression  ...                               0
+14  classification  ...                               0
+15  classification  ...                              -3
+16  classification  ...                               0
+17  classification  ...                              -6
+18  classification  ...                              -2
+19  classification  ...                               2
+20  classification  ...                              -1
+21  classification  ...                              -1
+22  classification  ...                              -5
+23  classification  ...                              -2
+24  classification  ...                              -4
+25  classification  ...                              10
+26  classification  ...                               7
+27  classification  ...                               1
+28  classification  ...                               4
+
+[29 rows x 9 columns]
+
+========================================================================
+Ячейка 8
+Тип: markdown
+Номер выполнения: —
+## 4. Графики и экспорт
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 9
+Тип: code
+Номер выполнения: 4
+figures = reports / "figures" / "feature_importance"
+figures.mkdir(parents=True, exist_ok=True)
+
+def importance_plot(frame, column, xlabel, filename, *, error_column=None):
+    points = frame.sort_values(column, ascending=False, kind="stable")
+    fig, ax = plt.subplots(figsize=(9, 6))
+    error = points[error_column] if error_column else None
+    ax.barh(points["feature"], points[column], xerr=error, capsize=3, color="#447a9f")
+    ax.invert_yaxis()
+    ax.axvline(0, color="gray", linewidth=0.8)
+    ax.set(xlabel=xlabel, ylabel="")
+    fig.tight_layout()
+    fig.savefig(figures / f"{filename}.png", dpi=200, bbox_inches="tight")
+    plt.show()
+    plt.close(fig)
+
+for task, points in comparison.groupby("task", sort=False):
+    importance_plot(points, "builtin_importance", builtin_names[task], f"{task}_builtin")
+    importance_plot(points, "permutation_mean", f"{units[task]} (среднее ± SD)",
+                    f"{task}_permutation", error_column="permutation_sd")
+
+outputs = {
+    "comparison": comparison,
+    "permutation_repeats": repeats,
+    "validation_baselines": baselines,
+    "random_forest_transformed": encoded,
+}
+for name, frame in outputs.items():
+    path = reports / f"feature_importance_{name}.csv"
+    frame.to_csv(path, index=False, encoding="utf-8")
+    print(f"{path.relative_to(root)} — {len(frame)} строк")
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+[Сохранено изображение: image/png]
+regression_builtin.png
+
+[Вывод 2: display_data]
+[Сохранено изображение: image/png]
+regression_permutation.png
+
+[Вывод 3: display_data]
+[Сохранено изображение: image/png]
+classification_builtin.png
+
+[Вывод 4: display_data]
+[Сохранено изображение: image/png]
+classification_permutation.png
+
+[Вывод 5: stream]
+reports/feature_importance_comparison.csv — 29 строк
+reports/feature_importance_permutation_repeats.csv — 580 строк
+reports/feature_importance_validation_baselines.csv — 2 строк
+reports/feature_importance_random_forest_transformed.csv — 476 строк
+
+
+========================================================================
+Ячейка 10
+Тип: markdown
+Номер выполнения: —
+## 5. Сравнение рангов и выводы
+--- Сохранённые выводы ---
+(нет)
+
+========================================================================
+Ячейка 11
+Тип: code
+Номер выполнения: 5
+focus = ["weight_g_actual", "brand", "bean_composition", "arabica_percent", "roast_group",
+         "origin_group", "origin_countries_count", "manufacturer_country", "price"]
+focus_table = comparison.loc[comparison["feature"].isin(focus),
+    ["task", "feature", "builtin_rank", "permutation_rank", "permutation_mean", "permutation_sd"]]
+display(focus_table.round(6))
+
+paragraphs = []
+for task, points in comparison.groupby("task", sort=False):
+    title = "Регрессия цены" if task == "regression" else "Классификация популярности"
+    top_builtin = ", ".join(points.nsmallest(3, "builtin_rank")["feature"])
+    top_permutation = ", ".join(points.nsmallest(3, "permutation_rank")["feature"])
+    rank_rho = points["builtin_importance"].rank().corr(points["permutation_mean"].rank())
+    largest_shift = points.loc[points["permutation_minus_builtin_rank"].abs().idxmax()]
+    negatives = points.loc[points["permutation_mean"].lt(0), "feature"].tolist()
+    paragraphs += [
+        f"### {title}",
+        f"Три первых признака по встроенной важности — {top_builtin}. "
+        f"По перемешиванию — {top_permutation}. Корреляция рангов Спирмена {rank_rho:.3f}.",
+        f"Наибольший сдвиг ранга у {largest_shift.feature}: {largest_shift.builtin_rank} → "
+        f"{largest_shift.permutation_rank}. Отрицательная средняя важность: "
+        f"{', '.join(negatives) if negatives else 'таких признаков нет'}.",
+    ]
+    focused = points.set_index("feature")
+    for feature in focus:
+        if feature in focused.index:
+            row = focused.loc[feature]
+            paragraphs.append(
+                f"- {feature} — ранг {int(row.builtin_rank)} → {int(row.permutation_rank)}, "
+                f"перестановка {row.permutation_mean:+.5f} ± {row.permutation_sd:.5f}."
+            )
+
+paragraphs += [
+    "Встроенные меры отражают использование признаков внутри обученных деревьев. "
+    "У MDI признаки с большим числом вариантов разбиения могут получать больше суммарной важности, "
+    "даже после объединения OHE. PredictionValuesChange оценивает изменение предсказаний "
+    "в структуре CatBoost. Перестановка измеряет изменение качества конкретной модели на validation.",
+    "Состав кофе и доля арабики, а также признаки происхождения могут частично дублировать информацию. "
+    "Тогда модель способна опираться на связанный признак после перемешивания одного из них. "
+    "Перемешивание также способно создать редкие для каталога сочетания, например бренда и страны. "
+    "Ранговая таблица помогает увидеть расхождения, но сама по себе не устанавливает их причину.",
+    "Интервалы показывают разброс повторных перемешиваний на одной validation. "
+    "Отрицательное среднее означает, что при перемешивании метрика в среднем улучшалась в этом замере. "
+    "Эти оценки описывают используемую модель и выборку. Они не показывают "
+    "причинный эффект или направление изменения целевой переменной.",
+]
+display(Markdown("\n\n".join(paragraphs)))
+--- Сохранённые выводы ---
+
+[Вывод 1: display_data]
+          task                feature  builtin_rank  permutation_rank  permutation_mean  permutation_sd
+    regression        weight_g_actual             1                 1         47.952321        2.218971
+    regression                  brand             2                 2          7.625265        0.541460
+    regression   manufacturer_country             3                 3          6.472632        0.394877
+    regression           origin_group             4                 5          2.545287        0.159367
+    regression        arabica_percent             8                 8          1.492078        0.151279
+    regression origin_countries_count             7                 9          1.147416        0.135202
+    regression       bean_composition            10                10          1.112133        0.092352
+    regression            roast_group            11                12          0.378537        0.114613
+classification                  brand             1                 1          0.416913        0.014667
+classification            roast_group             5                 2          0.015195        0.004969
+classification                  price             3                 3          0.012513        0.008031
+classification       bean_composition             7                 5          0.008081        0.004746
+classification           origin_group             4                 6          0.006702        0.005250
+classification        weight_g_actual             9                 8          0.002659        0.004590
+classification   manufacturer_country             2                12         -0.000182        0.007606
+classification origin_countries_count            13                14         -0.001223        0.001853
+classification        arabica_percent            11                15         -0.004442        0.003756
+
+[Вывод 2: display_data]
+### Регрессия цены
+
+Три первых признака по встроенной важности — weight_g_actual, brand, manufacturer_country. По перемешиванию — weight_g_actual, brand, manufacturer_country. Корреляция рангов Спирмена 0.965.
+
+Наибольший сдвиг ранга у max_temperature: 6 → 4. Отрицательная средняя важность: таких признаков нет.
+
+- weight_g_actual — ранг 1 → 1, перестановка +47.95232 ± 2.21897.
+
+- brand — ранг 2 → 2, перестановка +7.62526 ± 0.54146.
+
+- bean_composition — ранг 10 → 10, перестановка +1.11213 ± 0.09235.
+
+- arabica_percent — ранг 8 → 8, перестановка +1.49208 ± 0.15128.
+
+- roast_group — ранг 11 → 12, перестановка +0.37854 ± 0.11461.
+
+- origin_group — ранг 4 → 5, перестановка +2.54529 ± 0.15937.
+
+- origin_countries_count — ранг 7 → 9, перестановка +1.14742 ± 0.13520.
+
+- manufacturer_country — ранг 3 → 3, перестановка +6.47263 ± 0.39488.
+
+### Классификация популярности
+
+Три первых признака по встроенной важности — brand, manufacturer_country, price. По перемешиванию — brand, roast_group, price. Корреляция рангов Спирмена 0.525.
+
+Наибольший сдвиг ранга у manufacturer_country: 2 → 12. Отрицательная средняя важность: manufacturer_country, taste_group, origin_countries_count, arabica_percent.
+
+- weight_g_actual — ранг 9 → 8, перестановка +0.00266 ± 0.00459.
+
+- brand — ранг 1 → 1, перестановка +0.41691 ± 0.01467.
+
+- bean_composition — ранг 7 → 5, перестановка +0.00808 ± 0.00475.
+
+- arabica_percent — ранг 11 → 15, перестановка -0.00444 ± 0.00376.
+
+- roast_group — ранг 5 → 2, перестановка +0.01520 ± 0.00497.
+
+- origin_group — ранг 4 → 6, перестановка +0.00670 ± 0.00525.
+
+- origin_countries_count — ранг 13 → 14, перестановка -0.00122 ± 0.00185.
+
+- manufacturer_country — ранг 2 → 12, перестановка -0.00018 ± 0.00761.
+
+- price — ранг 3 → 3, перестановка +0.01251 ± 0.00803.
+
+Встроенные меры отражают использование признаков внутри обученных деревьев. У MDI признаки с большим числом вариантов разбиения могут получать больше суммарной важности, даже после объединения OHE. PredictionValuesChange оценивает изменение предсказаний в структуре CatBoost. Перестановка измеряет изменение качества конкретной модели на validation.
+
+Состав кофе и доля арабики, а также признаки происхождения могут частично дублировать информацию. Тогда модель способна опираться на связанный признак после перемешивания одного из них. Перемешивание также способно создать редкие для каталога сочетания, например бренда и страны. Ранговая таблица помогает увидеть расхождения, но сама по себе не устанавливает их причину.
+
+Интервалы показывают разброс повторных перемешиваний на одной validation. Отрицательное среднее означает, что при перемешивании метрика в среднем улучшалась в этом замере. Эти оценки описывают используемую модель и выборку. Они не показывают причинный эффект или направление изменения целевой переменной.
+
+========================================================================
+Полная таблица reports/feature_importance_validation_baselines.csv
+task	metric	validation_score	n_train	n_validation	n_repeats	random_state	elapsed_seconds
+regression	MAPE, %	13.148620411082495	3537	758	20	42	18.653324721999525
+classification	F1-macro	0.7180291104431324	3537	758	20	42	5.491972944997542
+
+========================================================================
+Полная таблица reports/feature_importance_comparison.csv
+task	feature	builtin_method	builtin_importance	permutation_mean	permutation_sd	builtin_rank	permutation_rank	permutation_minus_builtin_rank
+regression	weight_g_actual	MDI	0.5762757718967627	47.952320529147975	2.218971303975071	1	1	0
+regression	brand	MDI	0.1808007238559758	7.625264852749119	0.5414601489060904	2	2	0
+regression	manufacturer_country	MDI	0.048026754798890195	6.472631587274401	0.39487701446718665	3	3	0
+regression	max_temperature	MDI	0.023660451772655168	2.6302947182430008	0.3496183898265048	6	4	-2
+regression	origin_group	MDI	0.04449414290024623	2.5452873533992744	0.1593672455887193	4	5	1
+regression	shelf_life_days	MDI	0.02902851627275015	2.392270696689395	0.2510227336838721	5	6	1
+regression	min_temperature	MDI	0.0171740524447154	1.531294966997508	0.14006972914387372	9	7	-2
+regression	arabica_percent	MDI	0.01933000356579492	1.4920781313657119	0.15127855402734292	8	8	0
+regression	origin_countries_count	MDI	0.022270561784526143	1.147415611321342	0.13520178130927762	7	9	2
+regression	bean_composition	MDI	0.016052879372691405	1.1121327256752536	0.09235198808801853	10	10	0
+regression	taste_group	MDI	0.009440164138779482	0.45695261468396753	0.10646229192033219	12	11	-1
+regression	roast_group	MDI	0.01146890542818427	0.37853697522298935	0.11461338809591777	11	12	1
+regression	units_in_pack	MDI	0.001492989703512933	3.9937178453541834e-05	0.0011349980610523658	13	13	0
+regression	segment	MDI	0.0004840820645152993	0.0	0.0	14	14	0
+classification	brand	PredictionValuesChange	48.24015854680415	0.4169128918953848	0.014667032002929379	1	1	0
+classification	roast_group	PredictionValuesChange	6.792234961536492	0.015195160179173346	0.0049693860636947675	5	2	-3
+classification	price	PredictionValuesChange	8.272950823404127	0.012512712025215528	0.008031305223339462	3	3	0
+classification	min_temperature	PredictionValuesChange	1.7384670598819159	0.008184397907447011	0.00375751458343488	10	4	-6
+classification	bean_composition	PredictionValuesChange	4.320839514222071	0.008081451451590805	0.004746479417038704	7	5	-2
+classification	origin_group	PredictionValuesChange	6.864586249062302	0.00670179194358535	0.005250059447202588	4	6	2
+classification	shelf_life_days	PredictionValuesChange	3.514393989196757	0.003396022931427983	0.007150430250396408	8	7	-1
+classification	weight_g_actual	PredictionValuesChange	2.8720004354200506	0.0026588261074281527	0.0045900467462237455	9	8	-1
+classification	units_in_pack	PredictionValuesChange	0.059302261994902364	0.0013807115734727816	0.0006390857776855234	14	9	-5
+classification	max_temperature	PredictionValuesChange	1.2752038379880426	0.0005267863051624022	0.0026183143289637023	12	10	-2
+classification	segment	PredictionValuesChange	0.0	0.0	0.0	15	11	-4
+classification	manufacturer_country	PredictionValuesChange	9.060937765316844	-0.00018201574035361378	0.007606354048102038	2	12	10
+classification	taste_group	PredictionValuesChange	4.61958184101191	-0.000978357624960785	0.005088933002832549	6	13	7
+classification	origin_countries_count	PredictionValuesChange	0.8270546584813476	-0.00122259723503787	0.0018526623654971154	13	14	1
+classification	arabica_percent	PredictionValuesChange	1.5422880556791454	-0.004442370980143467	0.003755957221242729	11	15	4
+
+========================================================================
+Полная таблица reports/feature_importance_random_forest_transformed.csv
+transformed_feature	importance	feature	column_type
+numeric__weight_g_actual	0.5762757718967627	weight_g_actual	numeric
+numeric__units_in_pack	0.001492989703512933	units_in_pack	numeric
+numeric__arabica_percent	0.008681478306353208	arabica_percent	numeric
+numeric__origin_countries_count	0.022270561784526143	origin_countries_count	numeric
+numeric__shelf_life_days	0.02902851627275015	shelf_life_days	numeric
+numeric__min_temperature	0.017103558014310193	min_temperature	numeric
+numeric__max_temperature	0.02358611276422424	max_temperature	numeric
+numeric__missingindicator_arabica_percent	0.010648525259441712	arabica_percent	missing_indicator
+numeric__missingindicator_min_temperature	7.049443040520442e-05	min_temperature	missing_indicator
+numeric__missingindicator_max_temperature	7.433900843092902e-05	max_temperature	missing_indicator
+categorical__segment_consumer	0.00042472558452353313	segment	one_hot
+categorical__segment_sample	5.9356479991766154e-05	segment	one_hot
+categorical__brand_2А КОФЕ	0.0001085906108683883	brand	one_hot
+categorical__brand_9 BAR coffee & roasters	0.0014108855173455717	brand	one_hot
+categorical__brand_ADX	0.0001715918754913972	brand	one_hot
+categorical__brand_ALMAFOOD	0.00010171804500531392	brand	one_hot
+categorical__brand_ALPS COFFEE	0.00047453384004322185	brand	one_hot
+categorical__brand_ANTIDOTE	4.441942441317753e-05	brand	one_hot
+categorical__brand_ATARO COFFEE	0.00021023909184744366	brand	one_hot
+categorical__brand_ATLAS	0.0007329016346228205	brand	one_hot
+categorical__brand_ATTACHE	2.4102136303759397e-05	brand	one_hot
+categorical__brand_Alpinico	3.58460474325576e-05	brand	one_hot
+categorical__brand_Alta Roma	0.00031187092094109954	brand	one_hot
+categorical__brand_Amado	0.0003275447098510066	brand	one_hot
+categorical__brand_Ambassador	0.00017436847771959185	brand	one_hot
+categorical__brand_Arbat Cafe	3.5205636755661964e-05	brand	one_hot
+categorical__brand_Aroti	0.00016563567281380063	brand	one_hot
+categorical__brand_Arribo	6.256019949443933e-05	brand	one_hot
+categorical__brand_BAO	1.0224095713014504e-05	brand	one_hot
+categorical__brand_BARISTA COFFEE HOME	0.0001136766155706336	brand	one_hot
+categorical__brand_BARISTA Coffee	5.590833881021184e-06	brand	one_hot
+categorical__brand_BASKEY	0.0005499403315448637	brand	one_hot
+categorical__brand_BELLO COFFEE	0.00028715082797749225	brand	one_hot
+categorical__brand_BOGGI ESPRESSO ITALIANO	3.0204889551886024e-05	brand	one_hot
+categorical__brand_BONA PLANTA	0.00014201990030722684	brand	one_hot
+categorical__brand_BONGOSTO	1.7178368820986205e-06	brand	one_hot
+categorical__brand_BRAVOS COFFEESHOP	0.00012199610642701709	brand	one_hot
+categorical__brand_BUENOS DIAS	1.8626976259829888e-05	brand	one_hot
+categorical__brand_BUNADESTA	2.2863946431137493e-06	brand	one_hot
+categorical__brand_BYMIA	0.00022846004891680061	brand	one_hot
+categorical__brand_Bailyday	0.00010352389635318714	brand	one_hot
+categorical__brand_Barbaro	0.00011665431889943583	brand	one_hot
+categorical__brand_Barista PRO	0.0001343876249603927	brand	one_hot
+categorical__brand_Barista SCR	0.00019995140009537678	brand	one_hot
+categorical__brand_Bazzara	0.003673314133820007	brand	one_hot
+categorical__brand_Beato	1.5157241003815902e-06	brand	one_hot
+categorical__brand_Bialetti	2.7487312615071545e-06	brand	one_hot
+categorical__brand_Biennale	5.268773549695958e-05	brand	one_hot
+categorical__brand_Black Moon	0.00024929767673688994	brand	one_hot
+categorical__brand_Blasercafe	0.0003113830042615854	brand	one_hot
+categorical__brand_Bombbar	3.619597162800998e-05	brand	one_hot
+categorical__brand_Bonfuse	0.002908400349593885	brand	one_hot
+categorical__brand_Breda	9.106011212709407e-05	brand	one_hot
+categorical__brand_Brend Co	1.4530275374234442e-05	brand	one_hot
+categorical__brand_Bristot	0.0014659929641325144	brand	one_hot
+categorical__brand_BroCaffee	0.0003651291218378961	brand	one_hot
+categorical__brand_Brocelliande	0.0009142360458395983	brand	one_hot
+categorical__brand_Bryallin	3.159648700614059e-05	brand	one_hot
+categorical__brand_Bushido	0.0005499828540776165	brand	one_hot
+categorical__brand_CAFFE' L'ANTICO	0.000684964917850979	brand	one_hot
+categorical__brand_CARTSELLI	0.00011524043170713341	brand	one_hot
+categorical__brand_CASELLA	5.5411848522912956e-06	brand	one_hot
+categorical__brand_CDEK Coffee	6.387442517053985e-05	brand	one_hot
+categorical__brand_CIAOBELLA COFFEE	2.902409145337236e-06	brand	one_hot
+categorical__brand_COFEE BEATS	2.699807544180728e-06	brand	one_hot
+categorical__brand_COFERIUM	0.0030255267074227737	brand	one_hot
+categorical__brand_COFFEE INN	8.918179848290192e-05	brand	one_hot
+categorical__brand_COFFEE WORKSHOP	3.6324659102107623e-06	brand	one_hot
+categorical__brand_COFFEEBEATS	0.0005300817259430436	brand	one_hot
+categorical__brand_CROSS COFFEE ROASTERS	8.017747276835258e-05	brand	one_hot
+categorical__brand_CULACCINO	1.6556342569860037e-05	brand	one_hot
+categorical__brand_Cafe du Burundi	0.00014583822634694463	brand	one_hot
+categorical__brand_Caffe Boasi	0.00012606193765890913	brand	one_hot
+categorical__brand_Caffe Poli	0.000126225215765048	brand	one_hot
+categorical__brand_Caffettiera	0.0005505729405634117	brand	one_hot
+categorical__brand_Caffè Perrero	9.559958772529537e-06	brand	one_hot
+categorical__brand_Camera Obscura	3.0904281172285956e-05	brand	one_hot
+categorical__brand_Caribia	0.00011128405079675921	brand	one_hot
+categorical__brand_Carraro	0.0025712446783255354	brand	one_hot
+categorical__brand_Carte Noire	0.00022536684817340367	brand	one_hot
+categorical__brand_Clever coffee	7.537992636517844e-05	brand	one_hot
+categorical__brand_CofeFest	1.9169329726189456e-06	brand	one_hot
+categorical__brand_Coffee	1.9384243449467826e-07	brand	one_hot
+categorical__brand_Coffee Cartel	0.00026138406281113534	brand	one_hot
+categorical__brand_Coffee Charged	9.364194922654093e-06	brand	one_hot
+categorical__brand_Coffee Kaffa	5.9466556057354575e-06	brand	one_hot
+categorical__brand_Coffee Nature	5.034690162643184e-05	brand	one_hot
+categorical__brand_Coffee Top	4.2491503441634786e-05	brand	one_hot
+categorical__brand_Coffee.Set	2.963122185622436e-05	brand	one_hot
+categorical__brand_CoffeeBreak	3.5020095316171446e-05	brand	one_hot
+categorical__brand_CoffeeSpace	7.72755927543641e-05	brand	one_hot
+categorical__brand_Coffesso	0.0002383172466656734	brand	one_hot
+categorical__brand_Colors Coffee	0.00025931630844526965	brand	one_hot
+categorical__brand_Compagnia Dell'Arabica	5.856766163288201e-05	brand	one_hot
+categorical__brand_Corto Coffee	2.868229692111594e-06	brand	one_hot
+categorical__brand_Cuattro	0.00021851551601974957	brand	one_hot
+categorical__brand_Cultura Coffee Roasters	9.331344909061702e-06	brand	one_hot
+categorical__brand_DE JANEIRO	0.00020140704619188394	brand	one_hot
+categorical__brand_DON CUP	0.00023691855187014339	brand	one_hot
+categorical__brand_DONG PHUONG	3.443970072327574e-05	brand	one_hot
+categorical__brand_Dallmayr	6.52933341684389e-05	brand	one_hot
+categorical__brand_Dat Saigon	4.032896371138079e-05	brand	one_hot
+categorical__brand_Davidoff	6.2361209265595264e-06	brand	one_hot
+categorical__brand_DeLonghi	0.00013936407826255077	brand	one_hot
+categorical__brand_DeMarco	9.374327926767715e-05	brand	one_hot
+categorical__brand_Deorsola	5.5046271328627556e-05	brand	one_hot
+categorical__brand_Don Cortez	2.5027973555781256e-05	brand	one_hot
+categorical__brand_Don Tostador	1.0790001560739912e-06	brand	one_hot
+categorical__brand_Dono Rica	3.979330546490323e-06	brand	one_hot
+categorical__brand_EARL	4.361610874252255e-05	brand	one_hot
+categorical__brand_EGOISTE	0.002883787859068815	brand	one_hot
+categorical__brand_ELEVATOR	7.418302357351234e-05	brand	one_hot
+categorical__brand_EMBE	1.5826607436628355e-05	brand	one_hot
+categorical__brand_ENJOY COFFEE TOGETHER	0.00046506214466735923	brand	one_hot
+categorical__brand_EPSILON	0.0004917532013423904	brand	one_hot
+categorical__brand_ESPRESSO VIBE	3.0771191756110225e-05	brand	one_hot
+categorical__brand_Eilles Kaffee	1.5124481323668294e-05	brand	one_hot
+categorical__brand_El Gusto	0.00011153337153766172	brand	one_hot
+categorical__brand_Element Coffee	0.0001168229602661589	brand	one_hot
+categorical__brand_Ente	4.9901426560300606e-05	brand	one_hot
+categorical__brand_Epoca Coffee	2.4050391913001335e-05	brand	one_hot
+categorical__brand_Espresso Italiano	6.909537314241436e-05	brand	one_hot
+categorical__brand_EvaDia	0.00039136759522299643	brand	one_hot
+categorical__brand_Face to Face	0.00024874591922934724	brand	one_hot
+categorical__brand_Feliche life	0.001682753965238301	brand	one_hot
+categorical__brand_Fidelica	0.0001278263292103274	brand	one_hot
+categorical__brand_Fine Cup	0.00012519354770891737	brand	one_hot
+categorical__brand_Fresco	0.0011822832732155794	brand	one_hot
+categorical__brand_Fresh Taste Coffee	6.188817840074425e-06	brand	one_hot
+categorical__brand_Frito	1.0040314477048357e-05	brand	one_hot
+categorical__brand_Frumentum Coffee	0.0008168934689092807	brand	one_hot
+categorical__brand_G-Drive	3.851417849731204e-05	brand	one_hot
+categorical__brand_GEDONIQUE	1.0843507189944846e-05	brand	one_hot
+categorical__brand_GIRAFFE COFFEE	2.3755710782768755e-05	brand	one_hot
+categorical__brand_GRACIAS	0.00010119594714171752	brand	one_hot
+categorical__brand_GRAVITAS	0.0009665746566297959	brand	one_hot
+categorical__brand_GREENY BEAN	1.0188764046943299e-05	brand	one_hot
+categorical__brand_Gasian	2.925006660797979e-05	brand	one_hot
+categorical__brand_Gemma	0.00020881781434488103	brand	one_hot
+categorical__brand_Giamaica Caffe	0.0006577952203640233	brand	one_hot
+categorical__brand_Gran Sabor	9.018082785941728e-05	brand	one_hot
+categorical__brand_GranCoffero	7.77001534418478e-06	brand	one_hot
+categorical__brand_Grand Armenia	1.4115103365037834e-05	brand	one_hot
+categorical__brand_Great Grade Coffee	0.00018826793416908388	brand	one_hot
+categorical__brand_Green Card	0.00019729603014038356	brand	one_hot
+categorical__brand_Guantanamera	1.0388075036485692e-06	brand	one_hot
+categorical__brand_Gutenberg	0.0021154494483976963	brand	one_hot
+categorical__brand_HYDE	0.00010490015741433127	brand	one_hot
+categorical__brand_Hausbrandt	0.0011150101206826018	brand	one_hot
+categorical__brand_Hoop coffee brewer	0.0002622203311150589	brand	one_hot
+categorical__brand_IL MIO	4.839148003339523e-05	brand	one_hot
+categorical__brand_INGRESSO	9.060240231619414e-05	brand	one_hot
+categorical__brand_Impassion	0.003037292671489631	brand	one_hot
+categorical__brand_Italcaffe	0.001288841523189987	brand	one_hot
+categorical__brand_Italco	0.00016639899464559546	brand	one_hot
+categorical__brand_JAMADJI	1.4848099532683709e-07	brand	one_hot
+categorical__brand_Jardin	0.0015902070765969425	brand	one_hot
+categorical__brand_Julius Meinl	0.0007258874339365424	brand	one_hot
+categorical__brand_Julius Meinl TEA	0.00012099127781673405	brand	one_hot
+categorical__brand_KAFFA FRESCO	5.972423358886246e-06	brand	one_hot
+categorical__brand_KANGA	0.00017120984443506622	brand	one_hot
+categorical__brand_KOF.	4.046682149768244e-05	brand	one_hot
+categorical__brand_KULTA KATRIINA	1.108600432373431e-06	brand	one_hot
+categorical__brand_KURU KAHVE	2.106384192640364e-05	brand	one_hot
+categorical__brand_Kimbo	0.00041169057552809576	brand	one_hot
+categorical__brand_Kofeop	0.00027569793892251535	brand	one_hot
+categorical__brand_Kurukahveci Mehmet Efendi	0.0016181353148869166	brand	one_hot
+categorical__brand_L'OR	9.35420210270166e-05	brand	one_hot
+categorical__brand_LAST WISH	0.00016311543853212318	brand	one_hot
+categorical__brand_LAVESKO	5.286584649601605e-07	brand	one_hot
+categorical__brand_LEMNIS COFFEE	0.00014533543966932568	brand	one_hot
+categorical__brand_LUCAFFE	0.0009307347211370877	brand	one_hot
+categorical__brand_LaGas	0.00016039378086509442	brand	one_hot
+categorical__brand_LaViet	6.774421534005879e-06	brand	one_hot
+categorical__brand_Laboratoria coffee	1.316542599502747e-06	brand	one_hot
+categorical__brand_Lalibela сoffee	0.00027820509072835756	brand	one_hot
+categorical__brand_Lancof	0.000829471113212409	brand	one_hot
+categorical__brand_Lavazza	0.0028784160644559475	brand	one_hot
+categorical__brand_Lazy Barista Roasting Company	3.8624936812523404e-05	brand	one_hot
+categorical__brand_Le Select	0.00048210485892994065	brand	one_hot
+categorical__brand_Lebo	0.00041078637109436835	brand	one_hot
+categorical__brand_Legend of AIDA	1.517173103309397e-05	brand	one_hot
+categorical__brand_Lemur Coffee Roasters	0.00021064329095243838	brand	one_hot
+categorical__brand_Leo&Mateo	4.935873027970814e-05	brand	one_hot
+categorical__brand_Lifehacker	2.758284307622209e-06	brand	one_hot
+categorical__brand_Limb	3.565974406296588e-05	brand	one_hot
+categorical__brand_Lobodis	0.00030390317474206246	brand	one_hot
+categorical__brand_Lofbergs	0.0008404657175154832	brand	one_hot
+categorical__brand_Luidor	0.00019646496940211883	brand	one_hot
+categorical__brand_MAXIMUS	7.357680120651005e-05	brand	one_hot
+categorical__brand_ME TRANG	0.00013165730321336477	brand	one_hot
+categorical__brand_MIKALE	0.0011698603094666563	brand	one_hot
+categorical__brand_MIKO	4.274865798847365e-05	brand	one_hot
+categorical__brand_MILAGRO	7.582207751222954e-05	brand	one_hot
+categorical__brand_MOKKA	7.002553731062654e-05	brand	one_hot
+categorical__brand_MONGARU	2.6176276224957148e-05	brand	one_hot
+categorical__brand_MONTARA	1.77812214107437e-05	brand	one_hot
+categorical__brand_MORVE DOL	1.1039114631480444e-05	brand	one_hot
+categorical__brand_MOVENPICK (J.J. Darboven)	5.969500184400729e-05	brand	one_hot
+categorical__brand_MUTE	0.004497073635705945	brand	one_hot
+categorical__brand_MacCoffee	0.0009593330363434414	brand	one_hot
+categorical__brand_Madeo	5.9569499811330695e-05	brand	one_hot
+categorical__brand_Maestro Di Caffe	5.81548661692195e-05	brand	one_hot
+categorical__brand_Maestro coffee	3.378429053230161e-05	brand	one_hot
+categorical__brand_MakBush	0.0004761209038275626	brand	one_hot
+categorical__brand_Malongo	0.0001600955232245158	brand	one_hot
+categorical__brand_Master Coffee	1.5285357431789283e-06	brand	one_hot
+categorical__brand_Medvedev`s Coffee	1.0614851265361646e-05	brand	one_hot
+categorical__brand_Melitta	3.580001421065637e-05	brand	one_hot
+categorical__brand_Miele	0.0010300813773926071	brand	one_hot
+categorical__brand_Miscela d'Oro	5.913204781306947e-05	brand	one_hot
+categorical__brand_Mokaflor	0.0018200221591609677	brand	one_hot
+categorical__brand_Molinari	0.003426635557969423	brand	one_hot
+categorical__brand_Monarch	0.0004168869160082391	brand	one_hot
+categorical__brand_Monkey Forest	0.00010221352702654818	brand	one_hot
+categorical__brand_Morning Coffee	1.7114117437301243e-05	brand	one_hot
+categorical__brand_Movenpick	0.0005934287234426617	brand	one_hot
+categorical__brand_Mr.Brown	5.172635195383136e-05	brand	one_hot
+categorical__brand_Musetti	4.1520510409239954e-05	brand	one_hot
+categorical__brand_NEVA COFFEE ROASTERS	8.421837609051007e-06	brand	one_hot
+categorical__brand_NORR	5.312123496467463e-05	brand	one_hot
+categorical__brand_NUDIST.	0.00026059133773938134	brand	one_hot
+categorical__brand_O&K coffee	9.947057297807816e-05	brand	one_hot
+categorical__brand_O'CCAFFE	0.0005979571039714968	brand	one_hot
+categorical__brand_ODYSSEY Coffee	1.727160856268949e-05	brand	one_hot
+categorical__brand_OKSPRESSO	3.54415244478371e-05	brand	one_hot
+categorical__brand_Oquendo	3.5606792021251166e-05	brand	one_hot
+categorical__brand_OrPro	1.0433909647849765e-05	brand	one_hot
+categorical__brand_Organic coffee	5.7302571061960694e-05	brand	one_hot
+categorical__brand_Orico	0.00024390579944389587	brand	one_hot
+categorical__brand_Ornelio	7.15566422463897e-06	brand	one_hot
+categorical__brand_Ozon fresh	0.0004950117195334459	brand	one_hot
+categorical__brand_PARABOLA	0.000132274274779083	brand	one_hot
+categorical__brand_PARACUBE	0.0001004649934698809	brand	one_hot
+categorical__brand_PARALLEL	3.2341713695207744e-05	brand	one_hot
+categorical__brand_PIX Coffee	0.00011045338119602461	brand	one_hot
+categorical__brand_PROFILE	5.355244061935426e-06	brand	one_hot
+categorical__brand_PROSPERO	2.532110005225466e-05	brand	one_hot
+categorical__brand_PURO	0.00016556135726490247	brand	one_hot
+categorical__brand_Padre&Sons	1.633548075193371e-05	brand	one_hot
+categorical__brand_Paul Coffee Company	4.985062044571312e-05	brand	one_hot
+categorical__brand_Paulig	0.001078371223500732	brand	one_hot
+categorical__brand_Pellini	0.00030499001375324604	brand	one_hot
+categorical__brand_Phuong Vy	2.5880851468484552e-05	brand	one_hot
+categorical__brand_Piazza del Caffe	0.00019340091017756272	brand	one_hot
+categorical__brand_Poetti	0.0012330939251832874	brand	one_hot
+categorical__brand_Pour Moi	0.00045258565464911034	brand	one_hot
+categorical__brand_Power Bean	9.709351918738555e-05	brand	one_hot
+categorical__brand_Presto caffe	2.429455259643216e-05	brand	one_hot
+categorical__brand_ProEspresso	5.322066683325363e-06	brand	one_hot
+categorical__brand_Q-upgrade	7.270375634187963e-05	brand	one_hot
+categorical__brand_QQ COFFEE	4.458039122790523e-05	brand	one_hot
+categorical__brand_RACCOON COFFEE	6.3651938191093665e-06	brand	one_hot
+categorical__brand_RICH D'OR	0.00043044820928252804	brand	one_hot
+categorical__brand_ROCO	0.00026194269397166196	brand	one_hot
+categorical__brand_ROKKA	0.021858983028023405	brand	one_hot
+categorical__brand_ROYAL COFFEE	8.111559713452962e-05	brand	one_hot
+categorical__brand_Rioba	0.0004894877505588561	brand	one_hot
+categorical__brand_Roastberry	4.309604771372052e-06	brand	one_hot
+categorical__brand_Rockets	0.009498506493877784	brand	one_hot
+categorical__brand_Rosneft	6.183922866524033e-06	brand	one_hot
+categorical__brand_S.PUDRA	2.7435338609856033e-05	brand	one_hot
+categorical__brand_SPECIAL COFFEE	0.0013236255015358408	brand	one_hot
+categorical__brand_SPECIALTY.RU	1.2126841818981982e-05	brand	one_hot
+categorical__brand_SURF COFFEE	0.00021218884319672984	brand	one_hot
+categorical__brand_San Paulo	7.153704887762991e-06	brand	one_hot
+categorical__brand_Santa Fe	0.001687935389339261	brand	one_hot
+categorical__brand_Santa Ricci	1.3154129127153631e-05	brand	one_hot
+categorical__brand_Santanino coffee	7.87370887645909e-05	brand	one_hot
+categorical__brand_Santino coffee	4.647094391160628e-06	brand	one_hot
+categorical__brand_Sibaristica	0.0003361997767260409	brand	one_hot
+categorical__brand_Spades-Coffee	0.0001471108817885981	brand	one_hot
+categorical__brand_Starbucks	0.008939741990565003	brand	one_hot
+categorical__brand_Stile di Vita	0.00028385310372266856	brand	one_hot
+categorical__brand_TAB	2.517097407571708e-05	brand	one_hot
+categorical__brand_TABERA	0.00029540839138950754	brand	one_hot
+categorical__brand_TO.Coffee	0.00038247126175386343	brand	one_hot
+categorical__brand_TODAY	0.00014574499472214648	brand	one_hot
+categorical__brand_TOP POSITION	0.00022276605397739913	brand	one_hot
+categorical__brand_TRAVELER'S COFFEE	0.00025256731215315335	brand	one_hot
+categorical__brand_TRUNG NGUYEN LEGEND	1.0518901805451195e-05	brand	one_hot
+categorical__brand_TUESTE CUBANO	4.576678753657824e-05	brand	one_hot
+categorical__brand_Tasty Coffee	0.0002884010570779548	brand	one_hot
+categorical__brand_Tattico	1.9561082249735473e-05	brand	one_hot
+categorical__brand_Tchibo	0.0002507815980359319	brand	one_hot
+categorical__brand_Tempelmann	0.000762644150434961	brand	one_hot
+categorical__brand_Tenweeks	9.853826367215345e-06	brand	one_hot
+categorical__brand_Tibio	0.0001048796316385628	brand	one_hot
+categorical__brand_Torabika	8.399705482341749e-06	brand	one_hot
+categorical__brand_Torrefacto	0.002734398715657298	brand	one_hot
+categorical__brand_Total Coffee	0.0002901123941707518	brand	one_hot
+categorical__brand_Totti Caffe	1.0548653446811483e-05	brand	one_hot
+categorical__brand_Trung Nguyen	4.833394377651032e-06	brand	one_hot
+categorical__brand_UCM	0.00029809694187273657	brand	one_hot
+categorical__brand_UNIBEANS	2.0331040349360672e-05	brand	one_hot
+categorical__brand_UNITY COFFEE	0.00028571114655288036	brand	one_hot
+categorical__brand_UPDATE	0.00014352340230732913	brand	one_hot
+categorical__brand_Unknown	0.017572667607207475	brand	one_hot
+categorical__brand_VALMONT	4.948883778941405e-05	brand	one_hot
+categorical__brand_VANSMI	5.571414615772338e-05	brand	one_hot
+categorical__brand_VINNY'S COFFEE	1.43005736621244e-05	brand	one_hot
+categorical__brand_VKUS	7.623735293972455e-05	brand	one_hot
+categorical__brand_VNC	0.0010932863548993154	brand	one_hot
+categorical__brand_VORTEX COFFEE	3.4621092579798463e-06	brand	one_hot
+categorical__brand_Vanlang	0.00015834706965174545	brand	one_hot
+categorical__brand_Velvesso	3.833305545737613e-05	brand	one_hot
+categorical__brand_Vergnano	0.00015544584680454162	brand	one_hot
+categorical__brand_Verle	8.72931204530612e-05	brand	one_hot
+categorical__brand_Verle Coffee Roasters	5.9206411209231505e-06	brand	one_hot
+categorical__brand_Veronese	0.0004236630323266053	brand	one_hot
+categorical__brand_Viet Cong	1.3697972370048173e-05	brand	one_hot
+categorical__brand_WILMAST	9.91200550009127e-05	brand	one_hot
+categorical__brand_Welday	1.1659124033621498e-05	brand	one_hot
+categorical__brand_Woseba	0.00022096070976889944	brand	one_hot
+categorical__brand_ZAMBEZI	0.0003386047796334079	brand	one_hot
+categorical__brand_ZARGAZZA	6.454107763828663e-05	brand	one_hot
+categorical__brand_ZAVOD Coffee	0.0003559436353205162	brand	one_hot
+categorical__brand_Zerno Caffe	4.2444044890903016e-05	brand	one_hot
+categorical__brand_Znak Coffee	2.5381517543681152e-06	brand	one_hot
+categorical__brand_choose	0.0002033840956344421	brand	one_hot
+categorical__brand_egoist	2.891171223831353e-06	brand	one_hot
+categorical__brand_illy	0.0010444027978948045	brand	one_hot
+categorical__brand_initio de coffee	8.118056361586365e-05	brand	one_hot
+categorical__brand_Арабика КИНАТА	3.866277692661863e-06	brand	one_hot
+categorical__brand_Ботаника кофе ростерс	0.00014978648832665302	brand	one_hot
+categorical__brand_Братский кофе. Валаамская обжарка	0.0007135699807159476	brand	one_hot
+categorical__brand_Васильчиковы Кофе	0.0002522288093575192	brand	one_hot
+categorical__brand_ВкусноКофе	0.00013438410803259275	brand	one_hot
+categorical__brand_Гелиос Феб	2.598659492358805e-05	brand	one_hot
+categorical__brand_Даблби	0.0017623099016209837	brand	one_hot
+categorical__brand_Династия	0.00010245603118267597	brand	one_hot
+categorical__brand_Династия кофе	5.795961985717042e-06	brand	one_hot
+categorical__brand_Жаркие Зёрна	0.00019442565759096044	brand	one_hot
+categorical__brand_Живой Кофе	0.0002282104565200127	brand	one_hot
+categorical__brand_Жокей	0.0003193377154544677	brand	one_hot
+categorical__brand_Идеальная чашка	0.00025277015526806667	brand	one_hot
+categorical__brand_Истерика вкуса	3.4675718187616996e-06	brand	one_hot
+categorical__brand_КОФЕДОКТОР	0.0001164008916353852	brand	one_hot
+categorical__brand_КОФЕИНЛАБ	0.0005790418323044963	brand	one_hot
+categorical__brand_КОФЕЛЬТУРА	4.816266996229218e-05	brand	one_hot
+categorical__brand_Калипсо Кофе	2.242689405480983e-05	brand	one_hot
+categorical__brand_Кантата	0.0002004447820122433	brand	one_hot
+categorical__brand_Кафетра	0.0008784097898536557	brand	one_hot
+categorical__brand_Комсомольская правда	2.5609229559715676e-05	brand	one_hot
+categorical__brand_Конунг	8.875204584567333e-05	brand	one_hot
+categorical__brand_Красная Чашка	8.404277038975492e-06	brand	one_hot
+categorical__brand_Лихтарь Кофе	0.0007963310497559146	brand	one_hot
+categorical__brand_Мануфактура кофе. Контркультурная обжарка	9.848796817874386e-05	brand	one_hot
+categorical__brand_Мафеолан	2.366205910628783e-05	brand	one_hot
+categorical__brand_Монтана Кофе	0.0003800623934109711	brand	one_hot
+categorical__brand_Московская кофейня на паяхъ	0.00047628984951650176	brand	one_hot
+categorical__brand_НЕКИСЛО КОФЕ	4.399178683166369e-06	brand	one_hot
+categorical__brand_НЕФТЬ coffee roasters	0.00010836500601903023	brand	one_hot
+categorical__brand_О, кофе	6.62351518908623e-05	brand	one_hot
+categorical__brand_ПРОСТО ХОРОШИЙ КОФЕ	1.1211609030891062e-05	brand	one_hot
+categorical__brand_ПЧК	1.3289271416532225e-05	brand	one_hot
+categorical__brand_Пейте Дома	0.0007674534248096505	brand	one_hot
+categorical__brand_Петр Первый	3.1895337596327194e-05	brand	one_hot
+categorical__brand_Подари чай	0.007184651097893585	brand	one_hot
+categorical__brand_Сварим-Заварим	7.032974721542508e-05	brand	one_hot
+categorical__brand_Сварщица Екатерина	0.004598193413561217	brand	one_hot
+categorical__brand_Серенада	5.3068128728908346e-06	brand	one_hot
+categorical__brand_Стрелка кофе	0.0001933136667665528	brand	one_hot
+categorical__brand_Твой Дом	5.909449990606415e-05	brand	one_hot
+categorical__brand_Тикорум	0.0016523663914847486	brand	one_hot
+categorical__brand_Точка Баланса	3.1222431171582105e-06	brand	one_hot
+categorical__brand_Триптих	4.966845874945655e-05	brand	one_hot
+categorical__brand_Фабрика кофе	0.00013576457423793191	brand	one_hot
+categorical__brand_Царское подворье	0.0006367394291481085	brand	one_hot
+categorical__brand_Чай.ru	4.742360264421224e-05	brand	one_hot
+categorical__brand_Черная Карта	2.160781634751834e-05	brand	one_hot
+categorical__brand_Чёрный брат	0.000332753276608928	brand	one_hot
+categorical__brand_Шоколадница	1.2989375881759966e-05	brand	one_hot
+categorical__brand_Элегаццио	6.458393000495866e-06	brand	one_hot
+categorical__roast_group_Без обжарки	0.00017500956394988238	roast_group	one_hot
+categorical__roast_group_Не указана	0.0014203786945310734	roast_group	one_hot
+categorical__roast_group_Светлая	0.003203078884721679	roast_group	one_hot
+categorical__roast_group_Смешанная	0.0006595487833975313	roast_group	one_hot
+categorical__roast_group_Средняя	0.0037616359588659594	roast_group	one_hot
+categorical__roast_group_Темная	0.0022492535427181457	roast_group	one_hot
+categorical__bean_composition_Unknown	0.0008470430364171012	bean_composition	one_hot
+categorical__bean_composition_Арабика	0.00853351526695624	bean_composition	one_hot
+categorical__bean_composition_Арабика/Робуста	0.0024118656271826812	bean_composition	one_hot
+categorical__bean_composition_Либерика	1.4403197206175644e-05	bean_composition	one_hot
+categorical__bean_composition_Робуста	0.004246052244929208	bean_composition	one_hot
+categorical__taste_group_Крепкий	0.0019243418599182703	taste_group	one_hot
+categorical__taste_group_Мягкий	0.00165603487069724	taste_group	one_hot
+categorical__taste_group_Не указана	0.002493183102736788	taste_group	one_hot
+categorical__taste_group_Несколько вариантов	0.000235237890797724	taste_group	one_hot
+categorical__taste_group_Средний	0.0031313664146294584	taste_group	one_hot
+categorical__origin_group_Австралия	4.848810480380916e-06	origin_group	one_hot
+categorical__origin_group_Боливия	2.3619234756176418e-05	origin_group	one_hot
+categorical__origin_group_Бразилия	0.006223957233041344	origin_group	one_hot
+categorical__origin_group_Бурунди	0.0005142892522889477	origin_group	one_hot
+categorical__origin_group_Венесуэла	0.00021857423252352102	origin_group	one_hot
+categorical__origin_group_Вьетнам	0.0008843720828477127	origin_group	one_hot
+categorical__origin_group_Гватемала	0.0013252248679171818	origin_group	one_hot
+categorical__origin_group_Гондурас	0.00026822839896142604	origin_group	one_hot
+categorical__origin_group_Доминиканская Республика	9.568321353980067e-05	origin_group	one_hot
+categorical__origin_group_Индия	0.000246503458836022	origin_group	one_hot
+categorical__origin_group_Индонезия	0.00038522715269311084	origin_group	one_hot
+categorical__origin_group_Йемен	0.0005623107734711398	origin_group	one_hot
+categorical__origin_group_Кения	0.0010413543037255937	origin_group	one_hot
+categorical__origin_group_Китай	9.760187394289413e-05	origin_group	one_hot
+categorical__origin_group_Колумбия	0.0020448151951549614	origin_group	one_hot
+categorical__origin_group_Коста-Рика	0.0015517888106514938	origin_group	one_hot
+categorical__origin_group_Куба	0.0002868658727439347	origin_group	one_hot
+categorical__origin_group_Лаос	2.902033143337084e-05	origin_group	one_hot
+categorical__origin_group_Мадагаскар	1.648202581912675e-05	origin_group	one_hot
+categorical__origin_group_Мексика	0.0004473276560007471	origin_group	one_hot
+categorical__origin_group_Не указана	0.018759964379485745	origin_group	one_hot
+categorical__origin_group_Никарагуа	0.002199908809222651	origin_group	one_hot
+categorical__origin_group_Папуа-Новая Гвинея	0.00014318123227440428	origin_group	one_hot
+categorical__origin_group_Перу	0.0002977541980508606	origin_group	one_hot
+categorical__origin_group_Руанда	0.00017661525715218223	origin_group	one_hot
+categorical__origin_group_Сальвадор	1.6344481057850396e-05	origin_group	one_hot
+categorical__origin_group_Смесь стран	0.0028750288674036562	origin_group	one_hot
+categorical__origin_group_Танзания	5.6260329423760595e-05	origin_group	one_hot
+categorical__origin_group_Уганда	0.0006871470821666932	origin_group	one_hot
+categorical__origin_group_Эфиопия	0.001748562465127208	origin_group	one_hot
+categorical__origin_group_Ямайка	0.001265281018052338	origin_group	one_hot
+categorical__manufacturer_country_Unknown	0.0010438461503469313	manufacturer_country	one_hot
+categorical__manufacturer_country_Австралия	5.655747029149042e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Англия	4.537979046102761e-06	manufacturer_country	one_hot
+categorical__manufacturer_country_Аруба	1.1867550646829932e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Беларусь	9.044223922351221e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Бельгия	0.000493206126903737	manufacturer_country	one_hot
+categorical__manufacturer_country_Бразилия	0.00030064179873828004	manufacturer_country	one_hot
+categorical__manufacturer_country_Бразилия, Италия	9.639520030496563e-07	manufacturer_country	one_hot
+categorical__manufacturer_country_Бразилия, Россия	7.801831918431013e-06	manufacturer_country	one_hot
+categorical__manufacturer_country_Бурунди	0.00013514809403107655	manufacturer_country	one_hot
+categorical__manufacturer_country_Великобритания	2.645256537611507e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Венесуэла, Россия	8.775774082456706e-06	manufacturer_country	one_hot
+categorical__manufacturer_country_Вьетнам	0.0002958848876657887	manufacturer_country	one_hot
+categorical__manufacturer_country_Германия	0.003716034172635224	manufacturer_country	one_hot
+categorical__manufacturer_country_Германия, Англия	1.4007858866237146e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Германия, Нидерланды	1.2695820975276134e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Германия, Швейцария	0.00027674832529897515	manufacturer_country	one_hot
+categorical__manufacturer_country_Доминиканская Республика	3.647221231849907e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Индонезия	1.126021749258043e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Испания	2.0705404366157385e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Италия	0.012660219183999597	manufacturer_country	one_hot
+categorical__manufacturer_country_Казахстан	9.221149083584967e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Кения	3.28021001587618e-06	manufacturer_country	one_hot
+categorical__manufacturer_country_Китай	8.774667236696092e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Колумбия	5.504635523232536e-06	manufacturer_country	one_hot
+categorical__manufacturer_country_Коста Рика	0.00014540956185214406	manufacturer_country	one_hot
+categorical__manufacturer_country_Куба	8.818205379144269e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Мексика	0.00031146315577686336	manufacturer_country	one_hot
+categorical__manufacturer_country_Не указана	0.0001942162913785463	manufacturer_country	one_hot
+categorical__manufacturer_country_Нидерланды	0.0062610085689376324	manufacturer_country	one_hot
+categorical__manufacturer_country_Нидерланды, Англия	2.2078897705541292e-07	manufacturer_country	one_hot
+categorical__manufacturer_country_Нидерланды, Германия	0.00033905006789657804	manufacturer_country	one_hot
+categorical__manufacturer_country_Никарагуа, Россия	3.589887312061797e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Польша	0.00012975867437345546	manufacturer_country	one_hot
+categorical__manufacturer_country_Португалия	0.00039962214379822634	manufacturer_country	one_hot
+categorical__manufacturer_country_Россия	0.012416313247441985	manufacturer_country	one_hot
+categorical__manufacturer_country_Россия, Бразилия	9.553532316744002e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Россия, Бразилия, Вьетнам	6.628485425878105e-06	manufacturer_country	one_hot
+categorical__manufacturer_country_Россия, Бразилия, Колумбия	9.301043170498964e-06	manufacturer_country	one_hot
+categorical__manufacturer_country_Россия, Бразилия, Уганда	6.598967389174721e-06	manufacturer_country	one_hot
+categorical__manufacturer_country_Россия, Вьетнам	3.5985742883162292e-06	manufacturer_country	one_hot
+categorical__manufacturer_country_Россия, Индонезия	2.7133274061768533e-06	manufacturer_country	one_hot
+categorical__manufacturer_country_Россия, Колумбия	1.3732827680192883e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Россия, Уганда	7.841929025551248e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Руанда	9.02026371999099e-07	manufacturer_country	one_hot
+categorical__manufacturer_country_США	2.530277313820788e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Турция	0.00319997321517382	manufacturer_country	one_hot
+categorical__manufacturer_country_Уганда	0.00012901657985028888	manufacturer_country	one_hot
+categorical__manufacturer_country_Финляндия	0.00104810428618758	manufacturer_country	one_hot
+categorical__manufacturer_country_Франция	0.002406206594476024	manufacturer_country	one_hot
+categorical__manufacturer_country_Швейцария	0.0003076387734404478	manufacturer_country	one_hot
+categorical__manufacturer_country_Швеция	0.0006763837421172413	manufacturer_country	one_hot
+categorical__manufacturer_country_Эфиопия	0.00020990576455691222	manufacturer_country	one_hot
+categorical__manufacturer_country_Эфиопия, Россия	6.882756271217106e-05	manufacturer_country	one_hot
+categorical__manufacturer_country_Япония	3.809589769499349e-06	manufacturer_country	one_hot
+
+========================================================================
+Полная таблица reports/feature_importance_permutation_repeats.csv
+task	feature	repeat	importance
+regression	weight_g_actual	1	48.079329606448134
+regression	weight_g_actual	2	49.39749010718753
+regression	weight_g_actual	3	45.887777884367814
+regression	weight_g_actual	4	47.74514465555702
+regression	weight_g_actual	5	49.321394780578544
+regression	weight_g_actual	6	45.87862897543569
+regression	weight_g_actual	7	46.873136416428366
+regression	weight_g_actual	8	48.83721557687545
+regression	weight_g_actual	9	52.854238586270206
+regression	weight_g_actual	10	48.338779294766226
+regression	weight_g_actual	11	50.204395847824564
+regression	weight_g_actual	12	48.888948779200284
+regression	weight_g_actual	13	47.700476028660546
+regression	weight_g_actual	14	43.09079362053763
+regression	weight_g_actual	15	43.784540261036966
+regression	weight_g_actual	16	48.97233153748889
+regression	weight_g_actual	17	48.677848746125264
+regression	weight_g_actual	18	46.20250360681951
+regression	weight_g_actual	19	47.53955034411328
+regression	weight_g_actual	20	50.7718859272376
+regression	units_in_pack	1	-6.986008532727794e-05
+regression	units_in_pack	2	-6.986008532727794e-05
+regression	units_in_pack	3	-0.001302742610484131
+regression	units_in_pack	4	-6.986008532727794e-05
+regression	units_in_pack	5	-0.0005555083586905596
+regression	units_in_pack	6	0.0038334258890131423
+regression	units_in_pack	7	-6.986008532727794e-05
+regression	units_in_pack	8	-6.986008532727794e-05
+regression	units_in_pack	9	0.0001288596186750368
+regression	units_in_pack	10	-0.0015371330054545496
+regression	units_in_pack	11	-0.0003547861141619535
+regression	units_in_pack	12	-0.000803343453142702
+regression	units_in_pack	13	-0.00019849649478231868
+regression	units_in_pack	14	0.002372243059891588
+regression	units_in_pack	15	-0.00032866427329381054
+regression	units_in_pack	16	-6.986008532727794e-05
+regression	units_in_pack	17	0.00030451234786177395
+regression	units_in_pack	18	-0.00019165388966335684
+regression	units_in_pack	19	-6.986008532727794e-05
+regression	units_in_pack	20	-7.894854940637686e-05
+regression	segment	1	0.0
+regression	segment	2	0.0
+regression	segment	3	0.0
+regression	segment	4	0.0
+regression	segment	5	0.0
+regression	segment	6	0.0
+regression	segment	7	0.0
+regression	segment	8	0.0
+regression	segment	9	0.0
+regression	segment	10	0.0
+regression	segment	11	0.0
+regression	segment	12	0.0
+regression	segment	13	0.0
+regression	segment	14	0.0
+regression	segment	15	0.0
+regression	segment	16	0.0
+regression	segment	17	0.0
+regression	segment	18	0.0
+regression	segment	19	0.0
+regression	segment	20	0.0
+regression	brand	1	7.0766313045575995
+regression	brand	2	6.752069990408595
+regression	brand	3	7.809564840556279
+regression	brand	4	7.802981456119786
+regression	brand	5	8.061352109363826
+regression	brand	6	7.494070871248306
+regression	brand	7	8.251387078834584
+regression	brand	8	7.474073265431615
+regression	brand	9	7.677027700143922
+regression	brand	10	6.982924534683724
+regression	brand	11	7.531714674131324
+regression	brand	12	7.104977969018398
+regression	brand	13	7.579449529330896
+regression	brand	14	8.197195757655786
+regression	brand	15	7.142111670802082
+regression	brand	16	7.128910907100321
+regression	brand	17	7.109309920737148
+regression	brand	18	8.725637677551441
+regression	brand	19	7.973539907357869
+regression	brand	20	8.630365889948903
+regression	roast_group	1	0.2909590429140074
+regression	roast_group	2	0.1407450375016719
+regression	roast_group	3	0.23616739382412533
+regression	roast_group	4	0.3206116349786434
+regression	roast_group	5	0.4336938629147671
+regression	roast_group	6	0.38229059086089556
+regression	roast_group	7	0.3506216944621361
+regression	roast_group	8	0.44068605502203617
+regression	roast_group	9	0.49349778853585136
+regression	roast_group	10	0.39727273903492843
+regression	roast_group	11	0.23871150853544698
+regression	roast_group	12	0.2735156323817858
+regression	roast_group	13	0.5118587409898954
+regression	roast_group	14	0.6393595901445082
+regression	roast_group	15	0.41907816781733054
+regression	roast_group	16	0.32705183567053275
+regression	roast_group	17	0.4757604098564734
+regression	roast_group	18	0.27968005744247115
+regression	roast_group	19	0.44258757055900233
+regression	roast_group	20	0.4765901510132782
+regression	bean_composition	1	1.0830249609020068
+regression	bean_composition	2	0.9503506240319926
+regression	bean_composition	3	1.0634141992865604
+regression	bean_composition	4	0.9648686972085851
+regression	bean_composition	5	1.1867529727807362
+regression	bean_composition	6	1.06840372826165
+regression	bean_composition	7	1.1535118296390312
+regression	bean_composition	8	1.0705887849434461
+regression	bean_composition	9	1.2648938829332934
+regression	bean_composition	10	1.1683806657348121
+regression	bean_composition	11	1.0657963762538856
+regression	bean_composition	12	1.0391792026444744
+regression	bean_composition	13	1.174095138786944
+regression	bean_composition	14	1.1827983464590552
+regression	bean_composition	15	1.09165133139604
+regression	bean_composition	16	1.1941744561929202
+regression	bean_composition	17	0.9986927227475348
+regression	bean_composition	18	1.0271978809579139
+regression	bean_composition	19	1.2784848795321242
+regression	bean_composition	20	1.2163938328120683
+regression	arabica_percent	1	1.2517230278136644
+regression	arabica_percent	2	1.4267533831224704
+regression	arabica_percent	3	1.4802575557954665
+regression	arabica_percent	4	1.3501101120458472
+regression	arabica_percent	5	1.6162208382340228
+regression	arabica_percent	6	1.4850198531017025
+regression	arabica_percent	7	1.468873181129494
+regression	arabica_percent	8	1.6130285519135779
+regression	arabica_percent	9	1.6298865066542714
+regression	arabica_percent	10	1.3299318680234347
+regression	arabica_percent	11	1.3598451257053483
+regression	arabica_percent	12	1.4695319089529626
+regression	arabica_percent	13	1.5148345877784415
+regression	arabica_percent	14	1.8686655603848354
+regression	arabica_percent	15	1.6605764393762854
+regression	arabica_percent	16	1.2109490907038758
+regression	arabica_percent	17	1.4319242578080438
+regression	arabica_percent	18	1.461214869884225
+regression	arabica_percent	19	1.6298620639898864
+regression	arabica_percent	20	1.5823538448963816
+regression	taste_group	1	0.5788928699146467
+regression	taste_group	2	0.5060725498069942
+regression	taste_group	3	0.4278324954018977
+regression	taste_group	4	0.46253538518617
+regression	taste_group	5	0.5338224424768026
+regression	taste_group	6	0.4644065022678969
+regression	taste_group	7	0.5019921460055397
+regression	taste_group	8	0.5775808082921632
+regression	taste_group	9	0.3326336577213507
+regression	taste_group	10	0.6261624921663742
+regression	taste_group	11	0.5633315773533134
+regression	taste_group	12	0.3143622661323402
+regression	taste_group	13	0.28555789574081736
+regression	taste_group	14	0.4139537069696413
+regression	taste_group	15	0.2550780845508527
+regression	taste_group	16	0.5009345482055778
+regression	taste_group	17	0.4672783964929934
+regression	taste_group	18	0.29142268573399654
+regression	taste_group	19	0.49051655153928664
+regression	taste_group	20	0.5446852317206954
+regression	origin_group	1	2.549372334234574
+regression	origin_group	2	2.5997752317582137
+regression	origin_group	3	2.4093816002881763
+regression	origin_group	4	2.4141386171185424
+regression	origin_group	5	2.7455950389559582
+regression	origin_group	6	2.584952573195382
+regression	origin_group	7	2.655642655826748
+regression	origin_group	8	2.3400714750566713
+regression	origin_group	9	2.5983919793160695
+regression	origin_group	10	2.667296939358053
+regression	origin_group	11	2.8134651404577973
+regression	origin_group	12	2.2377773673039503
+regression	origin_group	13	2.6359358371256203
+regression	origin_group	14	2.3858906876870094
+regression	origin_group	15	2.761115728818897
+regression	origin_group	16	2.433509904526723
+regression	origin_group	17	2.739127418470602
+regression	origin_group	18	2.3139909011604143
+regression	origin_group	19	2.472176410289343
+regression	origin_group	20	2.548139227036744
+regression	origin_countries_count	1	1.0261107266670813
+regression	origin_countries_count	2	1.0537375239058981
+regression	origin_countries_count	3	1.351843626185648
+regression	origin_countries_count	4	1.1921426677663103
+regression	origin_countries_count	5	1.128358168872209
+regression	origin_countries_count	6	1.3439898650451028
+regression	origin_countries_count	7	1.2532925519231668
+regression	origin_countries_count	8	1.1774125622152187
+regression	origin_countries_count	9	1.1353227280900473
+regression	origin_countries_count	10	1.2761373924965316
+regression	origin_countries_count	11	1.3085726763407646
+regression	origin_countries_count	12	1.0777772402857604
+regression	origin_countries_count	13	1.1736956056793169
+regression	origin_countries_count	14	0.9755430386075936
+regression	origin_countries_count	15	1.1904643639705697
+regression	origin_countries_count	16	0.905715649314887
+regression	origin_countries_count	17	1.2306921325176745
+regression	origin_countries_count	18	0.9659163374309525
+regression	origin_countries_count	19	0.9135005505829223
+regression	origin_countries_count	20	1.268086818529186
+regression	manufacturer_country	1	7.010063518522477
+regression	manufacturer_country	2	6.092462059429332
+regression	manufacturer_country	3	7.1289690437029325
+regression	manufacturer_country	4	6.259272536913953
+regression	manufacturer_country	5	6.7385832624862605
+regression	manufacturer_country	6	6.519705082297806
+regression	manufacturer_country	7	6.503468476376051
+regression	manufacturer_country	8	5.981470312374411
+regression	manufacturer_country	9	6.063349211215877
+regression	manufacturer_country	10	6.030371351536536
+regression	manufacturer_country	11	6.197176845971262
+regression	manufacturer_country	12	7.1409768695163915
+regression	manufacturer_country	13	6.736412928436794
+regression	manufacturer_country	14	5.849572108735886
+regression	manufacturer_country	15	6.148302095025281
+regression	manufacturer_country	16	6.280713346332869
+regression	manufacturer_country	17	6.475662473275394
+regression	manufacturer_country	18	7.0668581074028705
+regression	manufacturer_country	19	6.700785164126357
+regression	manufacturer_country	20	6.528456951809277
+regression	shelf_life_days	1	2.5893971751002756
+regression	shelf_life_days	2	2.364382849979835
+regression	shelf_life_days	3	2.4324394689302054
+regression	shelf_life_days	4	2.2584159845791234
+regression	shelf_life_days	5	2.4660374212426373
+regression	shelf_life_days	6	2.3598714697477927
+regression	shelf_life_days	7	2.442560541751474
+regression	shelf_life_days	8	2.458980010935294
+regression	shelf_life_days	9	2.1140566397907374
+regression	shelf_life_days	10	2.478321823424256
+regression	shelf_life_days	11	1.9418890719169912
+regression	shelf_life_days	12	2.6765205578100826
+regression	shelf_life_days	13	2.596095825777958
+regression	shelf_life_days	14	2.952667313148451
+regression	shelf_life_days	15	2.4131356066855076
+regression	shelf_life_days	16	1.8786230895561484
+regression	shelf_life_days	17	2.18459546077616
+regression	shelf_life_days	18	2.7070739337399647
+regression	shelf_life_days	19	2.1538956481932434
+regression	shelf_life_days	20	2.37645404070177
+regression	min_temperature	1	1.5424061720518836
+regression	min_temperature	2	1.4783138352947596
+regression	min_temperature	3	1.5345510262458237
+regression	min_temperature	4	1.5473067504386933
+regression	min_temperature	5	1.477506500985296
+regression	min_temperature	6	1.5490708707939813
+regression	min_temperature	7	1.5675385453424528
+regression	min_temperature	8	1.5659326927929982
+regression	min_temperature	9	1.4915195337311893
+regression	min_temperature	10	1.3806750159016836
+regression	min_temperature	11	1.6263102413563235
+regression	min_temperature	12	1.4625958271865382
+regression	min_temperature	13	1.3995106381701738
+regression	min_temperature	14	1.177389568886456
+regression	min_temperature	15	1.8874378810656545
+regression	min_temperature	16	1.511297742317602
+regression	min_temperature	17	1.7172831679335587
+regression	min_temperature	18	1.6992686874255956
+regression	min_temperature	19	1.5805251547853345
+regression	min_temperature	20	1.4294594872441593
+regression	max_temperature	1	2.5744004291770537
+regression	max_temperature	2	2.781104762560762
+regression	max_temperature	3	3.0367689541031186
+regression	max_temperature	4	2.529437361650281
+regression	max_temperature	5	2.213330908702737
+regression	max_temperature	6	2.3564199023965315
+regression	max_temperature	7	2.7239181051920447
+regression	max_temperature	8	3.3754551470589416
+regression	max_temperature	9	2.268582133210254
+regression	max_temperature	10	3.275929386580275
+regression	max_temperature	11	2.744336932087924
+regression	max_temperature	12	2.894293270725816
+regression	max_temperature	13	2.242985666654496
+regression	max_temperature	14	2.9791886649597163
+regression	max_temperature	15	2.362084675376284
+regression	max_temperature	16	2.4400965937576764
+regression	max_temperature	17	2.202271010408378
+regression	max_temperature	18	2.7735471506525258
+regression	max_temperature	19	2.166276878071381
+regression	max_temperature	20	2.6654664315338223
+classification	weight_g_actual	1	0.00348198252391152
+classification	weight_g_actual	2	0.002258734235807358
+classification	weight_g_actual	3	4.940449638224376e-05
+classification	weight_g_actual	4	0.006931899272822006
+classification	weight_g_actual	5	4.490979679949714e-05
+classification	weight_g_actual	6	0.006096579874681374
+classification	weight_g_actual	7	0.008942610790054095
+classification	weight_g_actual	8	0.00045305931591332893
+classification	weight_g_actual	9	0.013231677459584645
+classification	weight_g_actual	10	-0.008595667311298683
+classification	weight_g_actual	11	0.0070076327585355536
+classification	weight_g_actual	12	0.003462525710294706
+classification	weight_g_actual	13	-0.0008999416972776952
+classification	weight_g_actual	14	0.006397979749526828
+classification	weight_g_actual	15	-0.0007298158593819215
+classification	weight_g_actual	16	-0.0008157606986659571
+classification	weight_g_actual	17	0.001622132950107602
+classification	weight_g_actual	18	0.0042037146810887105
+classification	weight_g_actual	19	-0.0018312838824627864
+classification	weight_g_actual	20	0.0018641479821406293
+classification	units_in_pack	1	0.0013720346164758368
+classification	units_in_pack	2	0.0014334987066247917
+classification	units_in_pack	3	0.0013720346164758368
+classification	units_in_pack	4	0.0013720346164758368
+classification	units_in_pack	5	0.0013720346164758368
+classification	units_in_pack	6	0.0013720346164758368
+classification	units_in_pack	7	0.0029810222423348742
+classification	units_in_pack	8	0.0013720346164758368
+classification	units_in_pack	9	0.0013720346164758368
+classification	units_in_pack	10	0.0013720346164758368
+classification	units_in_pack	11	0.001323159281974906
+classification	units_in_pack	12	0.0013720346164758368
+classification	units_in_pack	13	0.0
+classification	units_in_pack	14	0.0013720346164758368
+classification	units_in_pack	15	0.0013720346164758368
+classification	units_in_pack	16	-2.422724089712336e-05
+classification	units_in_pack	17	0.0013720346164758368
+classification	units_in_pack	18	0.0026922938487564663
+classification	units_in_pack	19	0.0013720346164758368
+classification	units_in_pack	20	0.0013720346164758368
+classification	segment	1	0.0
+classification	segment	2	0.0
+classification	segment	3	0.0
+classification	segment	4	0.0
+classification	segment	5	0.0
+classification	segment	6	0.0
+classification	segment	7	0.0
+classification	segment	8	0.0
+classification	segment	9	0.0
+classification	segment	10	0.0
+classification	segment	11	0.0
+classification	segment	12	0.0
+classification	segment	13	0.0
+classification	segment	14	0.0
+classification	segment	15	0.0
+classification	segment	16	0.0
+classification	segment	17	0.0
+classification	segment	18	0.0
+classification	segment	19	0.0
+classification	segment	20	0.0
+classification	brand	1	0.40662713137417583
+classification	brand	2	0.4264970254580954
+classification	brand	3	0.4232717755912906
+classification	brand	4	0.43619847268467615
+classification	brand	5	0.3909276180313396
+classification	brand	6	0.40630451520606903
+classification	brand	7	0.43695468975346863
+classification	brand	8	0.40013354447064337
+classification	brand	9	0.41111912974282916
+classification	brand	10	0.41256305482456024
+classification	brand	11	0.4051088239821611
+classification	brand	12	0.4430865307953588
+classification	brand	13	0.411044903536793
+classification	brand	14	0.3975587449245921
+classification	brand	15	0.42912774006776006
+classification	brand	16	0.4031374718387185
+classification	brand	17	0.4133738249522777
+classification	brand	18	0.4230166584078802
+classification	brand	19	0.4395899379046288
+classification	brand	20	0.4226162443603775
+classification	roast_group	1	0.014524684018210388
+classification	roast_group	2	0.016362041369031632
+classification	roast_group	3	0.015480806047766915
+classification	roast_group	4	0.012431625206129171
+classification	roast_group	5	0.017070218678202798
+classification	roast_group	6	0.014454216132004483
+classification	roast_group	7	0.014185767716034081
+classification	roast_group	8	0.020606384482301232
+classification	roast_group	9	0.009529498725096563
+classification	roast_group	10	0.012705536320571698
+classification	roast_group	11	0.005948120865729711
+classification	roast_group	12	0.006171977085277391
+classification	roast_group	13	0.017634195104820005
+classification	roast_group	14	0.02352151133746172
+classification	roast_group	15	0.018076282769806218
+classification	roast_group	16	0.019639394650942554
+classification	roast_group	17	0.019384069503932455
+classification	roast_group	18	0.01599432812111723
+classification	roast_group	19	0.007241394075144125
+classification	roast_group	20	0.022941151373886526
+classification	bean_composition	1	0.00810995862688868
+classification	bean_composition	2	0.01563943197243234
+classification	bean_composition	3	-0.0007832114448594885
+classification	bean_composition	4	0.008428119360662234
+classification	bean_composition	5	0.011687891601913636
+classification	bean_composition	6	0.011480268985402664
+classification	bean_composition	7	0.011529509258271231
+classification	bean_composition	8	0.0034647781561107927
+classification	bean_composition	9	0.011788844340130833
+classification	bean_composition	10	0.0057990236431682
+classification	bean_composition	11	-0.0028970911914412145
+classification	bean_composition	12	0.01235281246901676
+classification	bean_composition	13	0.006682344801562934
+classification	bean_composition	14	0.01222476107005166
+classification	bean_composition	15	0.011948024225788001
+classification	bean_composition	16	0.006334529323756888
+classification	bean_composition	17	0.008909342065080983
+classification	bean_composition	18	0.0007002534615017098
+classification	bean_composition	19	0.0075595161511063935
+classification	bean_composition	20	0.01066992215527085
+classification	arabica_percent	1	-0.0037656519200751637
+classification	arabica_percent	2	-0.0026667874349184384
+classification	arabica_percent	3	-0.008070082045378957
+classification	arabica_percent	4	-0.005196137043544269
+classification	arabica_percent	5	-0.0035614826430686586
+classification	arabica_percent	6	-0.006124519174100285
+classification	arabica_percent	7	-0.012446583750428286
+classification	arabica_percent	8	0.004004642790745194
+classification	arabica_percent	9	-0.006083003345003113
+classification	arabica_percent	10	0.003044715682372856
+classification	arabica_percent	11	-0.004273748817564704
+classification	arabica_percent	12	-0.0040693547788325235
+classification	arabica_percent	13	-0.0018089590945720158
+classification	arabica_percent	14	-0.0005412467536688448
+classification	arabica_percent	15	-0.0036599714460769928
+classification	arabica_percent	16	-0.0075546598979161494
+classification	arabica_percent	17	-0.00557912106457803
+classification	arabica_percent	18	-0.003839938398462528
+classification	arabica_percent	19	-0.009460153790264991
+classification	arabica_percent	20	-0.007195376677533449
+classification	taste_group	1	-0.002141224261198116
+classification	taste_group	2	0.0035114308751841294
+classification	taste_group	3	-0.007292457815117892
+classification	taste_group	4	-0.005146415497551793
+classification	taste_group	5	0.0024315400361245576
+classification	taste_group	6	-0.001870601796129634
+classification	taste_group	7	0.0008001152312575588
+classification	taste_group	8	-0.007498924189145995
+classification	taste_group	9	-0.006205382102702939
+classification	taste_group	10	0.003975425551259848
+classification	taste_group	11	0.004934266013054356
+classification	taste_group	12	0.00652673998058384
+classification	taste_group	13	-0.007530069142933082
+classification	taste_group	14	0.00741620043472202
+classification	taste_group	15	-0.005185155607784764
+classification	taste_group	16	0.0019662318044892935
+classification	taste_group	17	0.002243786353574362
+classification	taste_group	18	0.0029629917714597553
+classification	taste_group	19	-0.004995497358076584
+classification	taste_group	20	-0.008470152780284623
+classification	origin_group	1	0.0004216783940030888
+classification	origin_group	2	-0.0024790762075158623
+classification	origin_group	3	0.011288027783899257
+classification	origin_group	4	0.00945547603769581
+classification	origin_group	5	0.011759660356579604
+classification	origin_group	6	0.012465066808843073
+classification	origin_group	7	0.002282503062919994
+classification	origin_group	8	0.016102407866024127
+classification	origin_group	9	-0.0020369818872121304
+classification	origin_group	10	0.009232531418878365
+classification	origin_group	11	0.006811482531791646
+classification	origin_group	12	0.006698465869649062
+classification	origin_group	13	0.014946813277973758
+classification	origin_group	14	0.0024831356528015602
+classification	origin_group	15	0.0042653476497975795
+classification	origin_group	16	0.0015905074780749873
+classification	origin_group	17	0.008999536970232924
+classification	origin_group	18	0.010350332234957293
+classification	origin_group	19	0.00627854492218749
+classification	origin_group	20	0.003120378650125377
+classification	origin_countries_count	1	-0.001664761046477392
+classification	origin_countries_count	2	-0.0013913335569288865
+classification	origin_countries_count	3	0.0009125879577873697
+classification	origin_countries_count	4	0.0004403343744125987
+classification	origin_countries_count	5	0.00010041297516705239
+classification	origin_countries_count	6	-0.0005578766660186973
+classification	origin_countries_count	7	-0.0002036193610618353
+classification	origin_countries_count	8	-0.003613972965673673
+classification	origin_countries_count	9	-0.0018162499901982487
+classification	origin_countries_count	10	-0.00435281731980508
+classification	origin_countries_count	11	0.0007272337906294446
+classification	origin_countries_count	12	-0.0004998715413915278
+classification	origin_countries_count	13	-0.0017293371102189425
+classification	origin_countries_count	14	-0.00303416070973328
+classification	origin_countries_count	15	0.00010469027334225611
+classification	origin_countries_count	16	-0.0018625125696783984
+classification	origin_countries_count	17	-0.003843200377246836
+classification	origin_countries_count	18	0.00276844523432096
+classification	origin_countries_count	19	-0.004209681510520702
+classification	origin_countries_count	20	-0.0007262545814635812
+classification	manufacturer_country	1	0.0029698686745186498
+classification	manufacturer_country	2	0.0006848885117141101
+classification	manufacturer_country	3	0.0010895614349937244
+classification	manufacturer_country	4	0.00978603836475056
+classification	manufacturer_country	5	-0.004298056543013518
+classification	manufacturer_country	6	0.000951634930567602
+classification	manufacturer_country	7	-0.012538465516600983
+classification	manufacturer_country	8	0.003486553983851448
+classification	manufacturer_country	9	-0.004299503438810026
+classification	manufacturer_country	10	0.0006273368250074851
+classification	manufacturer_country	11	0.0035416797829226354
+classification	manufacturer_country	12	-0.007466231304541715
+classification	manufacturer_country	13	0.004205091884316503
+classification	manufacturer_country	14	0.014265245406522409
+classification	manufacturer_country	15	0.0039003243622222072
+classification	manufacturer_country	16	-0.016688086661615253
+classification	manufacturer_country	17	0.010041257202093368
+classification	manufacturer_country	18	0.0016814484749904102
+classification	manufacturer_country	19	-0.0035646050826260156
+classification	manufacturer_country	20	-0.012016296098335877
+classification	shelf_life_days	1	0.008053348464954091
+classification	shelf_life_days	2	0.015091063078935263
+classification	shelf_life_days	3	-0.008867392883342373
+classification	shelf_life_days	4	0.0036146215723573683
+classification	shelf_life_days	5	0.005584544935212876
+classification	shelf_life_days	6	0.008064549092077544
+classification	shelf_life_days	7	-0.00821507685193723
+classification	shelf_life_days	8	0.0038974824028898958
+classification	shelf_life_days	9	0.0064361651911203355
+classification	shelf_life_days	10	0.013822878482416368
+classification	shelf_life_days	11	0.0020139611823178916
+classification	shelf_life_days	12	0.0048389858629245275
+classification	shelf_life_days	13	-0.003599046770419001
+classification	shelf_life_days	14	0.01015283863216876
+classification	shelf_life_days	15	-0.003123185086836733
+classification	shelf_life_days	16	-0.006248133410364232
+classification	shelf_life_days	17	0.014782862527623841
+classification	shelf_life_days	18	-0.0041099499579734244
+classification	shelf_life_days	19	0.0002763214617436116
+classification	shelf_life_days	20	0.005453620702690287
+classification	min_temperature	1	0.012255464747355838
+classification	min_temperature	2	0.008434583403144957
+classification	min_temperature	3	0.010753458488115708
+classification	min_temperature	4	0.008017109025880487
+classification	min_temperature	5	0.004942527667815888
+classification	min_temperature	6	0.015622553751547308
+classification	min_temperature	7	-0.00013486605560719678
+classification	min_temperature	8	0.005116644483720512
+classification	min_temperature	9	0.006181384920080246
+classification	min_temperature	10	0.009374128805298865
+classification	min_temperature	11	0.0076929727251291435
+classification	min_temperature	12	0.012111340764050516
+classification	min_temperature	13	0.008439007057753245
+classification	min_temperature	14	0.008412138696407334
+classification	min_temperature	15	0.01012592608987506
+classification	min_temperature	16	0.006156555029251387
+classification	min_temperature	17	0.011177299514926298
+classification	min_temperature	18	0.012528603070222077
+classification	min_temperature	19	0.0011362725588169864
+classification	min_temperature	20	0.0053448534051555585
+classification	max_temperature	1	0.0006434631555546355
+classification	max_temperature	2	-0.0004994303941954215
+classification	max_temperature	3	0.0031212923292104344
+classification	max_temperature	4	0.0003323056826775028
+classification	max_temperature	5	-0.0020909033112436193
+classification	max_temperature	6	0.0028745396062842543
+classification	max_temperature	7	0.000863334813316019
+classification	max_temperature	8	-0.005964665077360598
+classification	max_temperature	9	-0.000758720578305061
+classification	max_temperature	10	0.0048632769349684635
+classification	max_temperature	11	-0.0010084391940144988
+classification	max_temperature	12	-0.0002322025224911206
+classification	max_temperature	13	0.0017127606512532534
+classification	max_temperature	14	0.002237562938516735
+classification	max_temperature	15	-0.002447205420074705
+classification	max_temperature	16	0.004274676423647095
+classification	max_temperature	17	-0.0014166352285436279
+classification	max_temperature	18	0.00482935804844975
+classification	max_temperature	19	-0.000259127521064606
+classification	max_temperature	20	-0.0005395152333368403
+classification	price	1	0.004370195316522496
+classification	price	2	0.01705614059496996
+classification	price	3	0.02312507406495312
+classification	price	4	0.0136794537518512
+classification	price	5	0.00997787366340308
+classification	price	6	0.01139474425189213
+classification	price	7	0.015233056606307027
+classification	price	8	0.016621853729625102
+classification	price	9	0.024443213484439563
+classification	price	10	0.0017877571347172383
+classification	price	11	0.02781188884315955
+classification	price	12	0.01106448860582887
+classification	price	13	0.011968303666503477
+classification	price	14	0.009408964264884578
+classification	price	15	0.0024423999374560967
+classification	price	16	0.005333799576070941
+classification	price	17	0.020468943668320416
+classification	price	18	-0.005367589477624279
+classification	price	19	0.012713665117198958
+classification	price	20	0.016720013703831027
